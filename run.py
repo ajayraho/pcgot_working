@@ -15,7 +15,19 @@ from typing import Dict, Any, List
 from graph_state import GraphState
 from orchestrator import Orchestrator
 from ollama_utils import call_ollama
+from sentence_transformers import SentenceTransformer
 
+# Load the tiny, lightning-fast embedding model (it will download once and run locally)
+print("Loading embedding model...")
+embed_model = SentenceTransformer('all-MiniLM-L6-v2')
+print("Model loaded!")
+
+def embed_fn(text: str) -> list[float]:
+    """Takes a string and returns a list of floats (the vector)."""
+    if not text:
+        return [0.0] * 384 # MiniLM uses 384 dimensions
+    # .tolist() converts the numpy array to a standard Python list
+    return embed_model.encode(text).tolist()
 
 # =========================
 # CONFIG
@@ -29,11 +41,19 @@ NUM_EXAMPLES = 3
 # LLM WRAPPER
 # =========================
 
-def truncate(text, n=800):
+def truncate(text):
     if not text:
         return ""
-    text = text[256:]
-    return text[:n] + ("..." if len(text) > n else "")
+    
+    marker = "Task:"
+    idx = text.find(marker)
+    
+    if idx != -1:
+        # Keep everything from the start up to the word "Task:"
+        return text[:idx + len(marker)] + "..."
+    
+    # Fallback if "Task:" isn't found
+    return text[:400] + "..."
 
 def clean_json(raw: str):
     raw = raw.strip()
@@ -114,7 +134,7 @@ def run():
         gs = GraphState(ex)
 
         # 2. Create Orchestrator
-        orch = Orchestrator(gs, llm_wrapper)
+        orch = Orchestrator(gs, llm_wrapper, embed_fn)
 
         # 3. Solve
         result = orch.solve()
