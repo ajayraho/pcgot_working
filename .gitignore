@@ -1,0 +1,57 @@
+# Byte‑compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+*.egg-info/
+dist/
+build/
+*.egg
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints/
+.continue/
+
+# Virtual environment
+venv/
+ENV/
+env/
+env.bak/
+
+# Data directories / archives (uncomment if needed)
+dataset/
+dataset/.ipynb_checkpoints/
+dataset/*.zip
+dataset/*.tar.gz
+dataset/*.tar
+
+# Logs & output
+*.log
+*.out
+*.err
+
+# Compiled binaries
+*.dll
+*.dylib
+*.so
+
+# Misc temporary files
+*.tmp
+*.bak
+*.swp
+*.swo
+
+# Ignore hidden files
+.*.swp
+.*.bak
+
+# Git metadata inside data folder
+dataset/**/.git/
