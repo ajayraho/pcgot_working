@@ -8,7 +8,7 @@ Flow:
 4. Run Orchestrator
 5. Print results
 """
-
+import os
 import json
 from typing import Dict, Any, List
 
@@ -16,6 +16,9 @@ from graph_state import GraphState
 from orchestrator import Orchestrator
 from ollama_utils import call_ollama
 from sentence_transformers import SentenceTransformer
+from translator import Translator
+
+ORCH_OUTPUT_DIR = "dataset/orchestrator_outputs"
 
 # Load the tiny, lightning-fast embedding model (it will download once and run locally)
 print("Loading embedding model...")
@@ -65,9 +68,13 @@ def clean_json(raw: str):
 
     return raw
 
-def llm_wrapper(prompt: str, context: Dict[str, Any] = None) -> Dict[str, Any]:
+def llm_wrapper(
+    prompt: str,
+    context: Dict[str, Any] = None,
+    system_prompt: str = None
+):
 
-    system = """
+    default_system = """
 You are a reasoning engine.
 
 Strictly return JSON:
@@ -77,7 +84,8 @@ Strictly return JSON:
   "used_nodes": ["p1", "p2"]
 }
 """
-
+    system = system_prompt or default_system
+    
     print("\n" + "-"*60)
     print("🧠 LLM PROMPT:")
     print(truncate(prompt))
@@ -120,6 +128,41 @@ def load_examples(path: str, limit: int) -> List[Dict[str, Any]]:
 # =========================
 # RUNNER
 # =========================
+def save_orchestrator_output(example, graph_state, result):
+
+    os.makedirs(ORCH_OUTPUT_DIR, exist_ok=True)
+
+    example_id = example.get(
+        "example_id",
+        "unknown"
+    )
+
+    save_path = os.path.join(
+        ORCH_OUTPUT_DIR,
+        f"{example_id}.json"
+    )
+
+    payload = {
+        "example_id": example_id,
+
+        # original dataset example
+        "raw_example": example,
+
+        # graph snapshot
+        "graph_state": {
+            "nodes": graph_state.nodes,
+            "edges": graph_state.edges
+        },
+
+        # orchestrator output
+        "orchestrator_result": result
+    }
+
+    with open(save_path, "w") as f:
+        json.dump(payload, f, indent=2)
+
+    print("\n💾 Saved orchestrator artifact:")
+    print(save_path)
 
 def run():
 
@@ -130,21 +173,55 @@ def run():
         print(f"Example {idx+1}")
         print("="*80)
 
-        # 1. Create GraphState
-        gs = GraphState(ex)
 
-        # 2. Create Orchestrator
-        orch = Orchestrator(gs, llm_wrapper, embed_fn)
 
-        # 3. Solve
-        result = orch.solve()
+        example_id = ex.get("example_id", "unknown")
 
+        orch_path = os.path.join(
+            ORCH_OUTPUT_DIR,
+            f"{example_id}.json"
+        )
+        
+        if os.path.exists(orch_path):
+        
+            print("\n📂 Found cached orchestrator artifact.")
+            print("Skipping orchestration.")
+        
+            with open(orch_path, "r") as f:
+                cached = json.load(f)
+        
+            result = cached["orchestrator_result"]
+        
+            gs = GraphState(ex)
+        
+        else:
+        
+            # normal orchestration
+            # 1. Create GraphState
+            gs = GraphState(ex)
+    
+            # 2. Create Orchestrator
+            orch = Orchestrator(gs, llm_wrapper, embed_fn)
+    
+            # 3. Solve
+            result = orch.solve()
+
+            save_orchestrator_output(
+                ex,
+                gs,
+                result
+            )
+
+        
         # 4. Print
         print("\nQuery:")
         print(gs.get_query_text())
 
         print("\nFinal Result:")
-        print("Solved:", result["goal_reached"])
+        print(
+            "Candidate Proof Found:",
+            result["candidate_proof_found"]
+        )
         print("Final Node:", result["final_node_id"])
 
         print("\nSteps:")
@@ -157,6 +234,29 @@ def run():
 
         print("\nGraph Summary:")
         print(result["graph_state_summary"])
+
+
+        # =========================
+        # Translator Stage
+        # =========================
+        
+        if result["candidate_branch"] is not None:
+        
+            print("\n" + "="*80)
+            print("🔤 TRANSLATOR PIPELINE")
+            print("="*80)
+        
+            translator = Translator(
+                graph_state=gs,
+                candidate_branch=result["candidate_branch"],
+                llm_fn=llm_wrapper
+            )
+        
+            formal_package = translator.run()
+        
+        else:
+            print("\n⚠️ No candidate branch found.")
+            print("Skipping translator.")
 
 
 # =========================
