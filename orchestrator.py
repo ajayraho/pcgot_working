@@ -4,6 +4,9 @@ import math
 import copy
 
 
+REPETITION_THRESHOLD = 0.92
+GOAL_CONVERGENCE_THRESHOLD = 0.80
+
 # =========================
 # Helpers (plug your embed fn here)
 # =========================
@@ -68,6 +71,13 @@ class Orchestrator:
         self.previous_embeddings = []
 
         self.steps_trace = []
+
+        # =========================
+        # GoT config
+        # =========================
+        self.enable_adaptive_got = True
+        self.got_similarity_threshold = 0.55
+        self.got_min_branch_score = 0.5
 
     # =========================
     # Utility
@@ -173,9 +183,36 @@ Return ONLY JSON:
     
             
     def _is_repetition(self, emb):
+
+        # =========================================================
+        # IMPORTANT:
+        # Near the goal, thoughts naturally become semantically
+        # similar because reasoning converges.
+        #
+        # So:
+        # high similarity != bad repetition
+        #
+        # We only reject repetition if the thought is:
+        #   1. very similar to previous thoughts
+        #   2. AND not close to the goal
+        # =========================================================
+    
+        # similarity to query/subgoals
+        goal_sim = max(
+            cosine(emb, tgt_emb)
+            for tgt_emb in self.goal_target_embeddings
+        )
+    
         for prev in self.previous_embeddings:
-            if cosine(emb, prev) > 0.92:
-                return True
+    
+            sim = cosine(emb, prev)
+    
+            # repetitive AND not converging
+            if sim > REPETITION_THRESHOLD:
+    
+                if goal_sim < GOAL_CONVERGENCE_THRESHOLD:
+                    return True
+    
         return False
 
     def _progress(self, new_emb, prev_emb):
@@ -322,8 +359,6 @@ Constraints:
 - Avoid circular or reversible statements
 - Do NOT introduce new logical transformations unless directly supported
 - Prefer direct deductions from premises
-- If the available statements already entail the Goal, you may output the Goal directly.
-- Only output the Goal if it follows from the provided statements.
 - If the available statements already entail the Goal, you may output the Goal directly.
 - Only output the Goal if it follows from the provided statements.
 
@@ -495,6 +530,14 @@ Return JSON:
         for _ in range(self.max_steps):
     
             status, branch = self.step()
+
+            # =========================
+            # Adaptive GoT trigger
+            # =========================
+            
+            if self.enable_adaptive_got and self.should_trigger_got():
+                print("\n🌐 Adaptive GoT Triggered")
+                self.got_merge()
     
             if status == "CANDIDATE_FOUND":
     
@@ -502,6 +545,7 @@ Return JSON:
                     "candidate_proof_found": True,
                     "final_node_id": branch["last_node"],
                     "path": branch["history"],
+                    "candidate_branch": branch,
                     "steps": self.steps_trace,
                     "graph_state_summary": {
                         "num_nodes": len(self.gs.nodes),
@@ -522,6 +566,7 @@ Return JSON:
             "candidate_proof_found": False,
             "final_node_id": final_node,
             "path": [],
+            "candidate_branch": None,
             "steps": self.steps_trace,
             "graph_state_summary": {
                 "num_nodes": len(self.gs.nodes),
@@ -529,3 +574,216 @@ Return JSON:
                 "num_branches": len(self.branches)
             }
         }
+
+    def got_merge(self):
+    
+        if len(self.branches) < 2:
+            return
+    
+        # =========================
+        # sort strongest branches
+        # =========================
+    
+        sorted_branches = sorted(
+            self.branches,
+            key=lambda b: b["score"],
+            reverse=True
+        )
+    
+        merged_count = 0
+    
+        # =========================
+        # pair top branches
+        # =========================
+    
+        for i in range(len(sorted_branches)):
+    
+            for j in range(i + 1, len(sorted_branches)):
+    
+                if merged_count >= self.max_got_pairs:
+                    break
+    
+                b1 = sorted_branches[i]
+                b2 = sorted_branches[j]
+    
+                n1 = b1["last_node"]
+                n2 = b2["last_node"]
+    
+                if n1 is None or n2 is None:
+                    continue
+    
+                t1 = self.gs.get_text(n1)
+                t2 = self.gs.get_text(n2)
+    
+                # avoid identical merges
+                if t1.strip().lower() == t2.strip().lower():
+                    continue
+    
+                prompt = f"""
+    You are performing Graph-of-Thought reasoning.
+    
+    Goal:
+    {self.query}
+    
+    Branch A conclusion:
+    {t1}
+    
+    Branch B conclusion:
+    {t2}
+    
+    Task:
+    Determine whether combining these two conclusions produces a stronger logical deduction toward the Goal.
+    
+    Rules:
+    - Combine ONLY if logically justified
+    - Do NOT invent facts
+    - Keep deduction concise
+    - Prefer grounded conclusions about entities
+    - Return EMPTY thought if no useful merge exists
+    - Prefer deductions that connect previously separate reasoning paths
+    
+    Return JSON:
+    {{
+      "thought": "...",
+      "confidence": 0.0-1.0
+    }}
+    """
+                print("-"*60)
+                print("🧠 GoT MERGE")
+                print("-"*60)
+                print("Branch A:", t1)
+                print("Branch B:", t2)
+                res = self.llm(prompt)
+                
+    
+                thought = res.get("thought", "").strip()
+                confidence = res.get("confidence", 0.0)
+    
+                if not thought:
+                    continue
+    
+                emb = self.embed(thought)
+    
+                # repetition check
+                if self._is_repetition(emb):
+                    continue
+                self.previous_embeddings.append(emb)
+    
+                # score
+                relevance = max(
+                    cosine(emb, tgt_emb)
+                    for tgt_emb in self.goal_target_embeddings
+                )
+    
+                score = 0.7 * relevance + 0.3 * confidence
+
+                print("\n🔀 GoT RESPONSE:")
+                print(thought)
+                print("Score:", round(score, 3))
+                
+                if score < 0.5:
+                    continue
+    
+                # =========================
+                # create merged node
+                # =========================
+    
+                node_id = self.gs.add_derived_node(thought)
+    
+                self.gs.add_edge(n1, node_id, "got_merge")
+                self.gs.add_edge(n2, node_id, "got_merge")
+    
+                # merged trajectory
+                traj1 = b1["trajectory_embedding"]
+                traj2 = b2["trajectory_embedding"]
+    
+                if traj1 is not None and traj2 is not None:
+    
+                    merged_traj = [
+                        (a + b) / 2
+                        for a, b in zip(traj1, traj2)
+                    ]
+    
+                else:
+                    merged_traj = emb
+    
+                # add merged branch
+                self.branches.append({
+                    "last_node": node_id,
+                    "score": (b1["score"] + b2["score"] + score) / 3,
+                    "history": b1["history"] + b2["history"] + [node_id],
+                    "streak": 0,
+                    "trajectory_embedding": merged_traj
+                })
+    
+                # trace
+                self.steps_trace.append({
+                    "step_index": self.step_count,
+                    "strategy": "GoT",
+                    "accepted": True,
+                    "proposal": {
+                        "thought": thought,
+                        "confidence": confidence,
+                        "used_nodes": [n1, n2]
+                    },
+                    "final_score": score
+                })
+    
+                merged_count += 1
+
+        # keep strongest branches only
+        self.branches = sorted(
+            self.branches,
+            key=lambda b: b["score"],
+            reverse=True
+        )[:self.max_beam]
+
+    def should_trigger_got(self):
+        if len(self.branches) < 2:
+            return False
+    
+        # sort best branches
+        branches = sorted(
+            self.branches,
+            key=lambda b: b["score"],
+            reverse=True
+        )
+    
+        # compare top branches
+        checked = 0
+    
+        for i in range(len(branches)):
+    
+            for j in range(i + 1, len(branches)):
+    
+                b1 = branches[i]
+                b2 = branches[j]
+    
+                # quality check
+                if (
+                    b1["score"] < self.got_min_branch_score
+                    or
+                    b2["score"] < self.got_min_branch_score
+                ):
+                    continue
+    
+                t1 = b1.get("trajectory_embedding")
+                t2 = b2.get("trajectory_embedding")
+    
+                if t1 is None or t2 is None:
+                    continue
+    
+                sim = cosine(t1, t2)
+    
+                checked += 1
+    
+                # ideal GoT zone:
+                # not too similar
+                # not too unrelated
+                if 0.20 < sim < self.got_similarity_threshold:
+                    return True
+    
+                if checked >= 3:
+                    break
+    
+        return False
