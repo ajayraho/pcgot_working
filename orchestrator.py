@@ -21,7 +21,13 @@ def cosine(a, b):
 
 
 class Orchestrator:
-    def __init__(self, graph_state, llm_fn, embed_fn):
+    def __init__(
+        self,
+        graph_state,
+        llm_fn,
+        embed_fn,
+        nli_fn
+    ):
 
         self.gs = graph_state
         self.llm = llm_fn
@@ -78,6 +84,10 @@ class Orchestrator:
         self.enable_adaptive_got = True
         self.got_similarity_threshold = 0.55
         self.got_min_branch_score = 0.5
+
+        self.nli = nli_fn
+
+        self.max_got_pairs = 2
 
     # =========================
     # Utility
@@ -232,30 +242,58 @@ Return ONLY JSON:
     
         return new_score - prev_score
 
+    def _logical_relation_score(self, thought):
+        """
+        NLI-based logical scoring.
+    
+        Measures whether the thought:
+        - supports query
+        - contradicts query
+        - is neutral
+        """
+    
+        nli = self.nli(thought, self.query)
+    
+        entailment = nli["entailment"]
+        contradiction = nli["contradiction"]
+    
+        # strong penalty for contradiction
+        final = entailment - contradiction
+    
+        return {
+            "entailment": entailment,
+            "contradiction": contradiction,
+            "score": final
+        }
+
 
     def _is_candidate_proof(self, thought):
-
         thought_emb = self.embed(thought)
     
-        # closeness to any decomposed target
-        sim = max(
+        semantic_sim = max(
             cosine(thought_emb, tgt_emb)
             for tgt_emb in self.goal_target_embeddings
         )
     
-        # grounding check
+        logic = self._logical_relation_score(thought)
+    
+        entailment = logic["entailment"]
+        contradiction = logic["contradiction"]
+    
         query_words = set(self._normalize(self.query).split())
         thought_words = set(self._normalize(thought).split())
     
-        overlap = len(query_words & thought_words) / (len(query_words) + 1e-6)
+        overlap = len(query_words & thought_words) / (
+            len(query_words) + 1e-6
+        )
     
-        # avoid huge explanatory paragraphs
         concise = len(thought_words) < 40
     
-        # candidate proof threshold
         return (
-            sim > 0.88
-            and overlap > 0.25
+            semantic_sim > 0.72
+            and entailment > 0.60
+            and contradiction < 0.30
+            and overlap > 0.20
             and concise
         )
     # =========================
@@ -433,7 +471,15 @@ Return JSON:
 
             relevance = max(cosine(emb, tgt_emb)for tgt_emb in self.goal_target_embeddings)
 
-            score = 0.5 * confidence + 0.3 * relevance + 0.2 * max(progress, 0)
+            logic = self._logical_relation_score(thought)
+            logic_score = logic["score"]
+
+            score = (
+                0.35 * confidence
+                + 0.25 * relevance
+                + 0.15 * max(progress, 0)
+                + 0.25 * logic_score
+            )
 
             if score < 0.4:
                 self.steps_trace.append({
@@ -510,7 +556,7 @@ Return JSON:
 
         avg_progress = sum(all_progress) / len(all_progress) if all_progress else 0
 
-        if avg_progress < 0.01:
+        if avg_progress < 0.05:
             self.beam_size = min(self.beam_size + 1, self.max_beam)
         else:
             self.beam_size = 1
@@ -675,7 +721,15 @@ Return JSON:
                     for tgt_emb in self.goal_target_embeddings
                 )
     
-                score = 0.7 * relevance + 0.3 * confidence
+                logic = self._logical_relation_score(thought)
+
+                logic_score = logic["score"]
+                
+                score = (
+                    0.45 * relevance
+                    + 0.25 * confidence
+                    + 0.30 * logic_score
+                )
 
                 print("\n🔀 GoT RESPONSE:")
                 print(thought)

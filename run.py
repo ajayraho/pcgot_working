@@ -15,14 +15,23 @@ from typing import Dict, Any, List
 from graph_state import GraphState
 from orchestrator import Orchestrator
 from ollama_utils import call_ollama
-from sentence_transformers import SentenceTransformer
+from sentence_transformers import (
+    SentenceTransformer,
+    CrossEncoder
+)
 from translator import Translator
 
 ORCH_OUTPUT_DIR = "dataset/orchestrator_outputs"
 
 # Load the tiny, lightning-fast embedding model (it will download once and run locally)
 print("Loading embedding model...")
-embed_model = SentenceTransformer('all-MiniLM-L6-v2')
+embed_model = SentenceTransformer(
+    'all-distilroberta-v1'
+)
+
+nli_model = CrossEncoder(
+    'cross-encoder/nli-distilroberta-base'
+)
 print("Model loaded!")
 
 def embed_fn(text: str) -> list[float]:
@@ -32,6 +41,27 @@ def embed_fn(text: str) -> list[float]:
     # .tolist() converts the numpy array to a standard Python list
     return embed_model.encode(text).tolist()
 
+def nli_score(premise: str, hypothesis: str):
+
+    """
+    Returns:
+        entailment score
+        contradiction score
+        neutral score
+    """
+
+    scores = nli_model.predict(
+        [(premise, hypothesis)],
+        apply_softmax=True
+    )[0]
+    print(scores)
+
+    return {
+        "contradiction": float(scores[0]),
+        "neutral": float(scores[1]),
+        "entailment": float(scores[2])
+    }
+    
 # =========================
 # CONFIG
 # =========================
@@ -201,7 +231,12 @@ def run():
             gs = GraphState(ex)
     
             # 2. Create Orchestrator
-            orch = Orchestrator(gs, llm_wrapper, embed_fn)
+            orch = Orchestrator(
+                gs,
+                llm_wrapper,
+                embed_fn,
+                nli_score
+            )
     
             # 3. Solve
             result = orch.solve()
