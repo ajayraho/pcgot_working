@@ -89,6 +89,8 @@ class Orchestrator:
 
         self.max_got_pairs = 2
 
+        self.high_progress_streak = 0
+
     # =========================
     # Utility
     # =========================
@@ -97,6 +99,44 @@ class Orchestrator:
         text = text.lower()
         text = re.sub(r"[^a-z0-9\s]", "", text)
         return text.strip()
+
+    def _goal_literal_coverage(self, thought):
+
+        query_words = set(
+            self._normalize(self.query).split()
+        )
+    
+        thought_words = set(
+            self._normalize(thought).split()
+        )
+    
+        # remove weak stopwords
+        ignore = {
+            "the",
+            "a",
+            "an",
+            "is",
+            "are",
+            "who",
+            "that",
+            "either",
+            "or",
+            "and",
+            "if",
+            "then"
+        }
+    
+        query_words = query_words - ignore
+        thought_words = thought_words - ignore
+    
+        if not query_words:
+            return 0.0
+    
+        overlap = len(
+            query_words & thought_words
+        )
+    
+        return overlap / len(query_words)
 
     def _decompose_query(self, query):
 
@@ -270,32 +310,135 @@ Return ONLY JSON:
     def _is_candidate_proof(self, thought):
         thought_emb = self.embed(thought)
     
-        semantic_sim = max(
+        # =========================
+        # similarity to decomposed targets
+        # =========================
+    
+        target_sim = max(
             cosine(thought_emb, tgt_emb)
             for tgt_emb in self.goal_target_embeddings
         )
+    
+        # =========================
+        # similarity to FULL query
+        # =========================
+    
+        full_query_sim = cosine(
+            thought_emb,
+            self.query_emb
+        )
+    
+        semantic_sim = max(
+            target_sim,
+            full_query_sim
+        )
+    
+        # =========================
+        # logical relation
+        # =========================
     
         logic = self._logical_relation_score(thought)
     
         entailment = logic["entailment"]
         contradiction = logic["contradiction"]
     
-        query_words = set(self._normalize(self.query).split())
-        thought_words = set(self._normalize(thought).split())
+        # =========================
+        # lexical overlap
+        # =========================
     
-        overlap = len(query_words & thought_words) / (
-            len(query_words) + 1e-6
+        query_words = set(
+            self._normalize(self.query).split()
         )
+    
+        thought_words = set(
+            self._normalize(thought).split()
+        )
+    
+        overlap = len(
+            query_words & thought_words
+        ) / (len(query_words) + 1e-6)
     
         concise = len(thought_words) < 40
     
+        # =========================
+        # combined proof criterion
+        # =========================
+
+        combined_semantic = (
+            0.6 * full_query_sim
+            + 0.4 * target_sim
+        )
+    
         return (
-            semantic_sim > 0.72
-            and entailment > 0.60
-            and contradiction < 0.30
+            combined_semantic > 0.68
+            and entailment > 0.35
+            and contradiction < 0.40
             and overlap > 0.20
             and concise
         )
+
+    def try_branch_conclusion(self, branch):
+        history = branch["history"][-6:]
+    
+        facts = []
+    
+        for nid in history:
+    
+            if nid in self.gs.nodes:
+    
+                facts.append(
+                    self.gs.get_text(nid)
+                )
+    
+        prompt = f"""
+    Goal:
+    {self.query}
+    
+    Known facts:
+    {chr(10).join(facts)}
+    
+    Task:
+    Determine whether the Goal can now be concluded.
+    
+    Rules:
+    - Use ONLY the provided facts
+    - Do NOT invent information
+    - If the Goal follows logically,
+      output the Goal EXACTLY
+    - Otherwise output EMPTY
+    
+    Return JSON:
+    {{
+      "thought": "...",
+      "confidence": 0.0-1.0
+    }}
+    """
+    
+        res = self.llm(prompt)
+    
+        thought = res.get(
+            "thought",
+            ""
+        ).strip()
+    
+        if not thought:
+            return None
+    
+        if thought.upper() == "EMPTY":
+            return None
+    
+        # verify candidate
+        if self._is_candidate_proof(thought):
+    
+            return {
+                "thought": thought,
+                "confidence": res.get(
+                    "confidence",
+                    0.5
+                )
+            }
+    
+        return None
     # =========================
     # Node Selection (embedding-based)
     # =========================
@@ -382,24 +525,28 @@ Return ONLY JSON:
         node_texts = [f"{nid}: {self.gs.get_text(nid)}" for nid in node_ids]
     
         return f"""
-Goal: {self.query}
+Goal:
+{self.query}
 
 Statements:
 {chr(10).join(node_texts)}
 
 Task:
-Use 1–2 statements to derive ONE new fact.
+Derive ONE new fact that helps prove the Goal.
 
-Constraints:
+Rules:
 - Must be logically derived
 - Must be NEW
-- Prefer concrete facts (not equivalences)
-- Avoid circular or reversible statements
-- Do NOT introduce new logical transformations unless directly supported
-- Prefer direct deductions from premises
-- If the available statements already entail the Goal, you may output the Goal directly.
-- Only output the Goal if it follows from the provided statements.
-
+- Use ONLY the provided statements
+- Combine at most 2 statements
+- Produce ONE short deduction
+- Prefer concrete facts about the target entity
+- Prefer deductions mentioning concepts from the Goal
+- Avoid abstract reformulations unless necessary
+- Do NOT explain your reasoning
+- Keep the thought under 20 words
+- If the Goal already follows from the statements,
+  output the Goal exactly
 
 Return JSON:
 {{
@@ -443,25 +590,6 @@ Return JSON:
 
             emb = self.embed(thought)
 
-            # repetition check (semantic)
-            if self._is_repetition(emb):
-            
-                self.steps_trace.append({
-                    "step_index": self.step_count,
-                    "strategy": "CoT" if self.beam_size == 1 else "ToT",
-                    "accepted": False,
-                    "proposal": {
-                        "thought": thought,
-                        "confidence": confidence,
-                        "used_nodes": used_nodes
-                    },
-                    "final_score": 0.0
-                })
-            
-                continue
-
-            self.previous_embeddings.append(emb)
-
             prev_emb = None
             if branch["last_node"]:
                 prev_emb = self.node_embeddings[branch["last_node"]]
@@ -480,6 +608,68 @@ Return JSON:
                 + 0.15 * max(progress, 0)
                 + 0.25 * logic_score
             )
+
+            # =========================
+            # candidate proof BEFORE repetition
+            # =========================
+            
+            if self._is_candidate_proof(thought):
+            
+                node_id = self.gs.add_derived_node(thought)
+            
+                self.node_embeddings[node_id] = emb
+            
+                for src in used_nodes:
+                    if src in self.gs.nodes:
+                        self.gs.add_edge(
+                            src,
+                            node_id,
+                            "candidate_proof"
+                        )
+            
+                candidate_branch = copy.deepcopy(branch)
+                candidate_branch["history"].append(node_id)
+                candidate_branch["last_node"] = node_id
+            
+                self.candidate_branch = candidate_branch
+            
+                self.steps_trace.append({
+                    "step_index": self.step_count,
+                    "strategy": "CoT" if self.beam_size == 1 else "ToT",
+                    "accepted": True,
+                    "proposal": {
+                        "thought": thought,
+                        "confidence": confidence,
+                        "used_nodes": used_nodes
+                    },
+                    "final_score": score
+                })
+            
+                print("\n✅ CANDIDATE PROOF FOUND")
+                print(thought)
+            
+                return "CANDIDATE_FOUND", candidate_branch
+
+
+            # =========================
+            # repetition AFTER proof check
+            # =========================
+            
+            if self._is_repetition(emb):
+            
+                self.steps_trace.append({
+                    "step_index": self.step_count,
+                    "strategy": "CoT" if self.beam_size == 1 else "ToT",
+                    "accepted": False,
+                    "proposal": {
+                        "thought": thought,
+                        "confidence": confidence,
+                        "used_nodes": used_nodes
+                    },
+                    "final_score": 0.0
+                })
+            
+                continue
 
             if score < 0.4:
                 self.steps_trace.append({
@@ -526,6 +716,39 @@ Return JSON:
                 "trajectory_embedding": new_traj
             }
 
+            # =========================
+            # branch-level synthesis
+            # =========================
+            
+            candidate = self.try_branch_conclusion(
+                new_branch
+            )
+            
+            if candidate is not None:
+            
+                candidate_node = self.gs.add_derived_node(
+                    candidate["thought"]
+                )
+            
+                self.gs.add_edge(
+                    node_id,
+                    candidate_node,
+                    "branch_conclusion"
+                )
+            
+                new_branch["history"].append(
+                    candidate_node
+                )
+            
+                new_branch["last_node"] = candidate_node
+            
+                self.candidate_branch = new_branch
+            
+                print("\n✅ BRANCH SYNTHESIS FOUND GOAL")
+                print(candidate["thought"])
+            
+                return "CANDIDATE_FOUND", new_branch
+
             self.steps_trace.append({
                 "step_index": self.step_count,
                 "strategy": "CoT" if self.beam_size == 1 else "ToT",
@@ -538,11 +761,9 @@ Return JSON:
                 "final_score": score
             })
 
-            # goal check (semantic)
-            if self._is_candidate_proof(thought):
-                return "CANDIDATE_FOUND", new_branch
-
             new_branches.append(new_branch)
+
+            self.previous_embeddings.append(emb)
 
         if not new_branches:
             return "DEAD", None
@@ -557,9 +778,16 @@ Return JSON:
         avg_progress = sum(all_progress) / len(all_progress) if all_progress else 0
 
         if avg_progress < 0.05:
-            self.beam_size = min(self.beam_size + 1, self.max_beam)
+            self.high_progress_streak = 0
+        
+            self.beam_size = min(
+                self.beam_size + 1,
+                self.max_beam
+            )
         else:
-            self.beam_size = 1
+            self.high_progress_streak += 1
+            if self.high_progress_streak >= 2:
+                self.beam_size = 1
         mode = "CoT" if self.beam_size == 1 else "ToT"
 
         print(f"[Step {self.step_count}] Mode: {mode}, Beam: {self.beam_size}")
@@ -710,9 +938,6 @@ Return JSON:
     
                 emb = self.embed(thought)
     
-                # repetition check
-                if self._is_repetition(emb):
-                    continue
                 self.previous_embeddings.append(emb)
     
                 # score
@@ -724,11 +949,17 @@ Return JSON:
                 logic = self._logical_relation_score(thought)
 
                 logic_score = logic["score"]
+
+                coverage = self._goal_literal_coverage(
+                    thought
+                )
                 
                 score = (
-                    0.45 * relevance
-                    + 0.25 * confidence
-                    + 0.30 * logic_score
+                    0.30 * confidence
+                    + 0.20 * relevance
+                    + 0.15 * max(progress, 0)
+                    + 0.15 * logic_score
+                    + 0.20 * coverage
                 )
 
                 print("\n🔀 GoT RESPONSE:")
