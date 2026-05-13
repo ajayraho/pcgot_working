@@ -37,12 +37,13 @@ def call_ollama(prompt: str, system: str = "", retries: int = 8, temperature=0.2
     Returns:
     - str: The cleaned text response from the model.
     """
-    print(f"Attempting to generate response with model `{model}` via Ollama...")
+    print(f"Ollama.{model} called.", end='\t')
     # Keep track if we already tried to start the server in this call
     tried_start_server = False
 
     for idx in range(retries):
-        print(f"Attempt {idx + 1}/{retries} to call Ollama...")
+        if idx>0:
+            print(f"Attempt {idx + 1}/{retries} to call Ollama...")
 
         try:
             # Send the POST request to Ollama API
@@ -70,7 +71,7 @@ def call_ollama(prompt: str, system: str = "", retries: int = 8, temperature=0.2
 
             result = json_response.get("response", "").strip()
 
-            print("Ollama generated the response successfully.")
+            print("received.")
             return result
 
         except requests.exceptions.ConnectionError as e:
