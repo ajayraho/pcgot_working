@@ -34,7 +34,9 @@ MAX_PREVIOUS_TRANSLATIONS = 5
 
 DEFAULT_CONFIDENCE = 0.5
 
-SYSTEM_PROMPT = "You are a strict formal logic translator."
+TRANSLATOR_LLM_TEMPERATURE = 0.1
+
+SYSTEM_PROMPT = "You are a STRICT, LOW-CREATIVITY formal logic translator. Your ONLY job is to convert exact English sentences into First-Order Logic (FOL)"
 
 SYSTEM_PROMPT_GLOSSARY = "You are a symbolic glossary generator."
 # ============================================================
@@ -90,7 +92,13 @@ class Translator:
         but avoid retranslating identical nodes twice.
         """
 
-        history = self.branch.get("history", [])
+        premise_ids = [
+            nid
+            for nid, node in self.gs.nodes.items()
+            if node.get("role") == "premise"
+        ]
+        
+        history = premise_ids + self.branch.get("history", [])
 
         ordered = []
         seen = set()
@@ -139,15 +147,28 @@ class Translator:
         joined = "\n".join(
             [f"- {x['text']}" for x in self.proof_path]
         )
+        premise_text = "\n".join([
+            f"{nid}: {node['text']}"
+            for nid, node in self.gs.nodes.items()
+            if node.get("role") == "premise"
+        ])
 
         prompt = f"""
 You are building a symbolic glossary for logical translation.
 
+Original Query (MUST BE COVERED IN GLOSSARY):
+{self.query}
+
+Original Premises:
+{premise_text}
+
+Reasoning Path:
+{joined}
+
 Task:
 Extract canonical entities and predicates from the proof trajectory.
-
-Proof trajectory:
-{joined}
+Extract all entities and logical predicates present in BOTH the Reasoning Path AND the Original Query.
+It is CRITICAL that every distinct concept in the Original Query has a corresponding predicate.
 
 Rules:
 - Prefer short reusable predicate names
@@ -161,7 +182,10 @@ Rules:
 - Keep predicates compact and solver-friendly
 - Do NOT generate FOL yet
 - Do NOT explain
-
+- DO NOT infer unstated facts.
+- DO NOT paraphrase semantics.
+- ONLY formalize explicit meaning.
+- If uncertain: return UNKNOWN_FORM instead of hallucinating.
 Return ONLY valid JSON:
 
 {{
@@ -175,15 +199,24 @@ Return ONLY valid JSON:
 }}
 """
 
-        res = self.llm(prompt, system_prompt=SYSTEM_PROMPT)
+        res = self.llm(prompt, system_prompt=SYSTEM_PROMPT_GLOSSARY, temperature=TRANSLATOR_LLM_TEMPERATURE)
 
         parsed = self._clean_json(res)
 
+        entities = parsed.get("entities", {})
+        predicates = parsed.get("predicates", {})
+        
+        if not isinstance(entities, dict):
+            entities = {}
+        
+        if not isinstance(predicates, dict):
+            predicates = {}
+        
         self.glossary = {
-            "entities": parsed.get("entities", {}),
-            "predicates": parsed.get("predicates", {})
+            "entities": entities,
+            "predicates": predicates
         }
-
+        
         return self.glossary
 
     # ============================================================
@@ -249,14 +282,18 @@ Return ONLY valid JSON:
 }}
 """
 
-        res = self.llm(prompt, system_prompt=SYSTEM_PROMPT)
+        res = self.llm(prompt, system_prompt=SYSTEM_PROMPT, temperature=TRANSLATOR_LLM_TEMPERATURE)
 
         parsed = self._clean_json(res)
+        fol = parsed.get("fol", "").strip()
+
+        if not fol:
+            fol = f"UNPARSEABLE({node['node_id']})"
 
         translation = {
             "node_id": node["node_id"],
             "text": node_text,
-            "fol": parsed.get("fol", ""),
+            "fol": fol,
             "confidence": parsed.get(
                 "confidence",
                 DEFAULT_CONFIDENCE
@@ -329,13 +366,17 @@ Return ONLY valid JSON:
 }}
 """
 
-        res = self.llm(prompt, system_prompt=SYSTEM_PROMPT_GLOSSARY)
+        res = self.llm(prompt, system_prompt=SYSTEM_PROMPT, temperature=TRANSLATOR_LLM_TEMPERATURE)
 
         parsed = self._clean_json(res)
+        fol = parsed.get("fol", "").strip()
+
+        if not fol:
+            fol = "UNPARSEABLE_QUERY"
 
         return {
             "text": self.query,
-            "fol": parsed.get("fol", "")
+            "fol": fol
         }
 
     # ============================================================
@@ -360,25 +401,108 @@ Return ONLY valid JSON:
     # ============================================================
 
     def save_package(self, package):
-
         os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-        example_id = self.gs.raw_data.get(
-            "example_id",
-            "unknown"
-        )
-
+    
+        # =========================
+        # resolve example id safely
+        # =========================
+    
+        example_id = "unknown"
+    
+        if hasattr(self.gs, "data"):
+    
+            example_id = self.gs.data.get(
+                "example_id",
+                "unknown"
+            )
+    
+        elif hasattr(self.gs, "raw_data"):
+    
+            example_id = self.gs.raw_data.get(
+                "example_id",
+                "unknown"
+            )
+    
+        elif hasattr(self.gs, "example_id"):
+    
+            example_id = self.gs.example_id
+    
         save_path = os.path.join(
             OUTPUT_DIR,
             f"{example_id}.json"
         )
-
+    
         with open(save_path, "w") as f:
             json.dump(package, f, indent=2)
-
+    
         print("\n💾 Saved translated proof package:")
         print(save_path)
 
+        # ============================================================
+    # STEP 8
+    # Append Translator Output
+    # Into Orchestrator Artifact
+    # ============================================================
+
+    def append_to_orchestrator_output(self, package):
+
+        example_id = "unknown"
+
+        if hasattr(self.gs, "data"):
+
+            example_id = self.gs.data.get(
+                "example_id",
+                "unknown"
+            )
+
+        elif hasattr(self.gs, "raw_data"):
+
+            example_id = self.gs.raw_data.get(
+                "example_id",
+                "unknown"
+            )
+
+        elif hasattr(self.gs, "example_id"):
+
+            example_id = self.gs.example_id
+
+        orch_path = os.path.join(
+            "dataset/orchestrator_outputs",
+            f"{example_id}.json"
+        )
+
+        if not os.path.exists(orch_path):
+
+            print("\n⚠️ Orchestrator artifact not found.")
+            return
+
+        # =========================
+        # load existing artifact
+        # =========================
+
+        with open(orch_path, "r") as f:
+            orch_data = json.load(f)
+
+        # =========================
+        # append translator output
+        # =========================
+
+        orch_data["translator_output"] = {
+            "glossary": package["glossary"],
+            "query": package["query"],
+            "proof_path": package["proof_path"],
+            "translations": package["translations"]
+        }
+
+        # =========================
+        # save updated artifact
+        # =========================
+
+        with open(orch_path, "w") as f:
+            json.dump(orch_data, f, indent=2)
+
+        print("\n🧩 Appended translator output into orchestrator artifact.")
+    
     # ============================================================
     # MAIN PIPELINE
     # ============================================================
@@ -416,5 +540,6 @@ Return ONLY valid JSON:
 
         # 5. save
         self.save_package(package)
+        self.append_to_orchestrator_output(package)
 
         return package

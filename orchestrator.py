@@ -4,7 +4,7 @@ import math
 import copy
 
 
-REPETITION_THRESHOLD = 0.92
+REPETITION_THRESHOLD = 0.97
 GOAL_CONVERGENCE_THRESHOLD = 0.80
 
 # =========================
@@ -39,10 +39,15 @@ class Orchestrator:
 
         # cache embeddings
         self.node_embeddings = {}
+        self.node_depths = {} # NEW: Track derivation depth
         for nid, node in self.gs.nodes.items():
             self.node_embeddings[nid] = self.embed(node["text"])
+            self.node_depths[nid] = 0 # Original premises have depth 0
 
         self.query = self.gs.get_query_text()
+
+        # NEW: Save a strict list of ONLY the original premise embeddings for grounding
+        self.premise_embeddings = [self.embed(node["text"]) for nid, node in self.gs.nodes.items() if node.get("role") == "premise"]
 
 
         # =========================
@@ -99,44 +104,6 @@ class Orchestrator:
         text = text.lower()
         text = re.sub(r"[^a-z0-9\s]", "", text)
         return text.strip()
-
-    def _goal_literal_coverage(self, thought):
-
-        query_words = set(
-            self._normalize(self.query).split()
-        )
-    
-        thought_words = set(
-            self._normalize(thought).split()
-        )
-    
-        # remove weak stopwords
-        ignore = {
-            "the",
-            "a",
-            "an",
-            "is",
-            "are",
-            "who",
-            "that",
-            "either",
-            "or",
-            "and",
-            "if",
-            "then"
-        }
-    
-        query_words = query_words - ignore
-        thought_words = thought_words - ignore
-    
-        if not query_words:
-            return 0.0
-    
-        overlap = len(
-            query_words & thought_words
-        )
-    
-        return overlap / len(query_words)
 
     def _decompose_query(self, query):
 
@@ -232,7 +199,7 @@ Return ONLY JSON:
             return [query]
     
             
-    def _is_repetition(self, emb):
+    def _is_repetition(self, emb, progress):
 
         # =========================================================
         # IMPORTANT:
@@ -246,23 +213,14 @@ Return ONLY JSON:
         #   1. very similar to previous thoughts
         #   2. AND not close to the goal
         # =========================================================
-    
-        # similarity to query/subgoals
-        goal_sim = max(
-            cosine(emb, tgt_emb)
-            for tgt_emb in self.goal_target_embeddings
-        )
-    
+
         for prev in self.previous_embeddings:
-    
             sim = cosine(emb, prev)
-    
-            # repetitive AND not converging
-            if sim > REPETITION_THRESHOLD:
-    
-                if goal_sim < GOAL_CONVERGENCE_THRESHOLD:
-                    return True
-    
+            
+            # Use your REPETITION_THRESHOLD (0.92) or hardcode 0.95
+            if sim > REPETITION_THRESHOLD and abs(progress) < 0.02:
+                return True
+                
         return False
 
     def _progress(self, new_emb, prev_emb):
@@ -285,29 +243,26 @@ Return ONLY JSON:
     def _logical_relation_score(self, thought):
         """
         NLI-based logical scoring.
-    
-        Measures whether the thought:
-        - supports query
-        - contradicts query
-        - is neutral
+        Allows neutral bridge steps to survive, but ruthlessly kills contradictions.
         """
-    
         nli = self.nli(thought, self.query)
     
         entailment = nli["entailment"]
+        neutral = nli["neutral"]
         contradiction = nli["contradiction"]
     
-        # strong penalty for contradiction
-        final = entailment - contradiction
+        # Give 'Neutral' a small credit for bridge steps; heavily penalize contradictions
+        final = (0.8 * entailment + 0.15 * neutral - 1.0 * contradiction)
     
         return {
             "entailment": entailment,
+            "neutral": neutral,
             "contradiction": contradiction,
             "score": final
         }
 
 
-    def _is_candidate_proof(self, thought):
+    def _is_support_trajectory(self, thought):
         thought_emb = self.embed(thought)
     
         # =========================
@@ -327,12 +282,11 @@ Return ONLY JSON:
             thought_emb,
             self.query_emb
         )
-    
-        semantic_sim = max(
-            target_sim,
-            full_query_sim
+
+        combined_semantic = (
+            0.6 * full_query_sim
+            + 0.4 * target_sim
         )
-    
         # =========================
         # logical relation
         # =========================
@@ -343,102 +297,93 @@ Return ONLY JSON:
         contradiction = logic["contradiction"]
     
         # =========================
-        # lexical overlap
+        # basic sanity
         # =========================
-    
-        query_words = set(
-            self._normalize(self.query).split()
-        )
     
         thought_words = set(
             self._normalize(thought).split()
         )
     
-        overlap = len(
-            query_words & thought_words
-        ) / (len(query_words) + 1e-6)
-    
         concise = len(thought_words) < 40
     
         # =========================
-        # combined proof criterion
+        # first-stage filter
         # =========================
-
-        combined_semantic = (
-            0.6 * full_query_sim
-            + 0.4 * target_sim
-        )
     
-        return (
+        if not (
             combined_semantic > 0.68
             and entailment > 0.35
             and contradiction < 0.40
-            and overlap > 0.20
             and concise
-        )
+        ):
+            return False
 
-    def try_branch_conclusion(self, branch):
-        history = branch["history"][-6:]
-    
-        facts = []
-    
-        for nid in history:
-    
-            if nid in self.gs.nodes:
-    
-                facts.append(
-                    self.gs.get_text(nid)
-                )
+        # =========================
+        # FINAL STRICT COMPLETION CHECK
+        # =========================
     
         prompt = f"""
-    Goal:
-    {self.query}
+Goal:
+{self.query}
+
+Candidate conclusion:
+{thought}
+
+Task:
+Determine whether the Candidate conclusion is logically sufficient to support the Goal.
+
+Important:
+- Related topics are NOT enough.
+- Being semantically similar is NOT enough.
+- The Candidate must either:
+  1. directly express the Goal,
+  OR
+  2. be a logically equivalent reformulation,
+  OR
+  3. strongly entail the Goal.
+
+Reject:
+- weaker claims
+- broader claims
+- partially related claims
+- prerequisite facts
+- category membership alone
+
+Examples:
+
+Goal:
+"Miroslav Venhoda loved music."
+
+Candidate:
+"Miroslav Venhoda is a musician."
+
+Output:
+{{"match": false}}
+
+Goal:
+"A Czech person wrote a book in 1946."
+
+Candidate:
+"Miroslav Venhoda, a Czech, published a book in 1946."
+
+Output:
+{{"match": true}}
+
+Return ONLY JSON:
+{{"match": true/false}}
+"""
     
-    Known facts:
-    {chr(10).join(facts)}
+        try:
     
-    Task:
-    Determine whether the Goal can now be concluded.
+            res = self.llm(prompt)
     
-    Rules:
-    - Use ONLY the provided facts
-    - Do NOT invent information
-    - If the Goal follows logically,
-      output the Goal EXACTLY
-    - Otherwise output EMPTY
+            return bool(res.get("match", False))
     
-    Return JSON:
-    {{
-      "thought": "...",
-      "confidence": 0.0-1.0
-    }}
-    """
+        except Exception:
     
-        res = self.llm(prompt)
-    
-        thought = res.get(
-            "thought",
-            ""
-        ).strip()
-    
-        if not thought:
-            return None
-    
-        if thought.upper() == "EMPTY":
-            return None
-    
-        # verify candidate
-        if self._is_candidate_proof(thought):
-    
-            return {
-                "thought": thought,
-                "confidence": res.get(
-                    "confidence",
-                    0.5
-                )
-            }
-    
-        return None
+            return False
+
+
     # =========================
     # Node Selection (embedding-based)
     # =========================
@@ -532,21 +477,26 @@ Statements:
 {chr(10).join(node_texts)}
 
 Task:
-Derive ONE new fact that helps prove the Goal.
+Derive ONE new intermediate fact that acts as a stepping stone toward the Goal.
 
-Rules:
-- Must be logically derived
-- Must be NEW
-- Use ONLY the provided statements
-- Combine at most 2 statements
-- Produce ONE short deduction
-- Prefer concrete facts about the target entity
-- Prefer deductions mentioning concepts from the Goal
-- Avoid abstract reformulations unless necessary
-- Do NOT explain your reasoning
-- Keep the thought under 20 words
-- If the Goal already follows from the statements,
-  output the Goal exactly
+Rules for VALID Logic:
+- You may use Modus Ponens (If A implies B, and A is true, therefore B is true).
+- You may use Modus Tollens (If A implies B, and B is false, therefore A is false).
+- You may use Disjunctive Syllogism (Either A or B is true; A is false; therefore B is true).
+
+Rules for STRICTLY BANNED Logic:
+- NEVER invent biconditionals ("iff", "if and only if") unless explicitly stated.
+- NEVER reverse implications (If A implies B, you CANNOT claim B implies A).
+- NEVER invert implications (If A implies B, you CANNOT claim Not A implies Not B).
+
+Constraints:
+- Must be logically derived from the given statements.
+- Use ONLY the provided statements.
+- Prefer combining 1-2 statements.
+- Produce ONE short deduction (under 15 words).
+- Do NOT explain your reasoning.
+- Do NOT use phrases like "Therefore" or "By p1".
+- Do NOT just repeat the Goal.
 
 Return JSON:
 {{
@@ -568,27 +518,83 @@ Return JSON:
 
         for branch in self.branches:
 
+            if branch.get("completed", False):
+                new_branches.append(branch)
+                continue
+
             node_ids = self.select_nodes_for_branch(branch)
             prompt = self.build_prompt(node_ids)
 
             res = self.llm(prompt)
 
-            thought = res.get("thought", "").strip()
+            thought = res.get("thought", res.get("deduction", "")).strip()
             confidence = res.get("confidence", 0.5)
             used_nodes = res.get("used_nodes", node_ids[:1])
 
-            if not thought:
+
+            # =========================
+            # Trust Decay Logic
+            # =========================
+            # Find the max depth of the parents used for this thought
+            parent_depths = [self.node_depths.get(src, 0) for src in used_nodes]
+            node_depth = max(parent_depths) + 1 if parent_depths else 1
+            
+            # Decay trust by 15% for every generation past the first derivation
+            trust_decay = max(0.65, 0.92 ** (node_depth - 1))
+
+            emb = self.embed(thought)
+
+            # [Keep your Echo Penalty here...]
+            # =========================
+            # ECHO PENALTY: Prevent Query Copying
+            # =========================
+            sim_to_full_query = cosine(emb, self.query_emb)
+            if sim_to_full_query > 0.985:
                 self.steps_trace.append({
                     "step_index": self.step_count,
                     "strategy": "CoT" if self.beam_size == 1 else "ToT",
                     "accepted": False,
-                    "proposal": None,
-                    "final_score": 0.0
+                    "proposal": {
+                        "thought": thought,
+                        "confidence": confidence,
+                        "used_nodes": used_nodes
+                    },
+                    "final_score": 0.0,
+                    "reason": "ECHO_PENALTY" # Logs that we killed a parrot
                 })
 
+                self._log_step_event(
+                    branch=branch,
+                    thought=thought,
+                    score=0.0,
+                    confidence=confidence,
+                    progress=0.0,
+                    logic_score=0.0,
+                    accepted=False,
+                    reason="ECHO_PENALTY"
+                )
                 continue
 
-            emb = self.embed(thought)
+            # =========================
+            # NEW: PREMISE GROUNDING PENALTY
+            # =========================
+            # The thought MUST mathematically resemble at least one original premise
+            premise_support = max(cosine(emb, p_emb) for p_emb in self.premise_embeddings)
+            
+            if premise_support < 0.45:
+                self.steps_trace.append({
+                    "step_index": self.step_count,
+                    "strategy": "CoT" if self.beam_size == 1 else "ToT",
+                    "accepted": False,
+                    "proposal": {
+                        "thought": thought,
+                        "confidence": confidence,
+                        "used_nodes": used_nodes
+                    },
+                    "final_score": 0.0,
+                    "reason": f"UNGROUNDED_HALLUCINATION (Support: {round(premise_support, 2)})"
+                })
+                continue
 
             prev_emb = None
             if branch["last_node"]:
@@ -597,65 +603,25 @@ Return JSON:
             progress = self._progress(emb, prev_emb)
             all_progress.append(progress)
 
-            relevance = max(cosine(emb, tgt_emb)for tgt_emb in self.goal_target_embeddings)
+            relevance = max(cosine(emb, tgt_emb) for tgt_emb in self.goal_target_embeddings)
 
             logic = self._logical_relation_score(thought)
             logic_score = logic["score"]
 
+            # Apply trust decay ONLY to the LLM's confidence, not the hard metrics
             score = (
-                0.35 * confidence
+                0.35 * (confidence * trust_decay)
                 + 0.25 * relevance
                 + 0.15 * max(progress, 0)
-                + 0.25 * logic_score
+                + 0.10 * logic_score
             )
-
-            # =========================
-            # candidate proof BEFORE repetition
-            # =========================
-            
-            if self._is_candidate_proof(thought):
-            
-                node_id = self.gs.add_derived_node(thought)
-            
-                self.node_embeddings[node_id] = emb
-            
-                for src in used_nodes:
-                    if src in self.gs.nodes:
-                        self.gs.add_edge(
-                            src,
-                            node_id,
-                            "candidate_proof"
-                        )
-            
-                candidate_branch = copy.deepcopy(branch)
-                candidate_branch["history"].append(node_id)
-                candidate_branch["last_node"] = node_id
-            
-                self.candidate_branch = candidate_branch
-            
-                self.steps_trace.append({
-                    "step_index": self.step_count,
-                    "strategy": "CoT" if self.beam_size == 1 else "ToT",
-                    "accepted": True,
-                    "proposal": {
-                        "thought": thought,
-                        "confidence": confidence,
-                        "used_nodes": used_nodes
-                    },
-                    "final_score": score
-                })
-            
-                print("\n✅ CANDIDATE PROOF FOUND")
-                print(thought)
-            
-                return "CANDIDATE_FOUND", candidate_branch
-
-
+            print(f"   ⚙️ [Branch Eval] {thought}")
+            print(f"      Score: {round(score, 3)} | Trust: {round(trust_decay, 2)} | Logic: {round(logic_score, 2)}")
             # =========================
             # repetition AFTER proof check
             # =========================
             
-            if self._is_repetition(emb):
+            if self._is_repetition(emb, progress):
             
                 self.steps_trace.append({
                     "step_index": self.step_count,
@@ -668,10 +634,21 @@ Return JSON:
                     },
                     "final_score": 0.0
                 })
+
+                self._log_step_event(
+                    branch=branch,
+                    thought=thought,
+                    score=0.0,
+                    confidence=confidence,
+                    progress=progress,
+                    logic_score=logic_score,
+                    accepted=False,
+                    reason="REPETITION"
+                )
             
                 continue
 
-            if score < 0.4:
+            if score < 0.3:
                 self.steps_trace.append({
                     "step_index": self.step_count,
                     "strategy": "CoT" if self.beam_size == 1 else "ToT",
@@ -683,12 +660,22 @@ Return JSON:
                     },
                     "final_score": score
                 })
-            
+                self._log_step_event(
+                    branch=branch,
+                    thought=thought,
+                    score=score,
+                    confidence=confidence,
+                    progress=progress,
+                    logic_score=logic_score,
+                    accepted=False,
+                    reason="LOW_SCORE"
+                )
                 continue
 
             # add node
             node_id = self.gs.add_derived_node(thought)
             self.node_embeddings[node_id] = emb
+            self.node_depths[node_id] = node_depth # NEW: Save depth
 
             for src in used_nodes:
                 if src in self.gs.nodes:
@@ -717,37 +704,23 @@ Return JSON:
             }
 
             # =========================
-            # branch-level synthesis
+            # candidate proof BEFORE repetition
             # =========================
             
-            candidate = self.try_branch_conclusion(
-                new_branch
+            if self._is_support_trajectory(thought):            
+                new_branch["candidate_score"] = score
+                new_branch["completed"] = True # NEW: Lock this branch from future steps!
+                print("\n🎯 Strong Support Trajectory Branch")
+                print(thought)
+            self._log_step_event(
+                branch=new_branch,
+                thought=thought,
+                score=score,
+                confidence=confidence,
+                progress=progress,
+                logic_score=logic_score,
+                accepted=True
             )
-            
-            if candidate is not None:
-            
-                candidate_node = self.gs.add_derived_node(
-                    candidate["thought"]
-                )
-            
-                self.gs.add_edge(
-                    node_id,
-                    candidate_node,
-                    "branch_conclusion"
-                )
-            
-                new_branch["history"].append(
-                    candidate_node
-                )
-            
-                new_branch["last_node"] = candidate_node
-            
-                self.candidate_branch = new_branch
-            
-                print("\n✅ BRANCH SYNTHESIS FOUND GOAL")
-                print(candidate["thought"])
-            
-                return "CANDIDATE_FOUND", new_branch
 
             self.steps_trace.append({
                 "step_index": self.step_count,
@@ -769,7 +742,41 @@ Return JSON:
             return "DEAD", None
 
         # sort
-        new_branches.sort(key=lambda x: x["score"], reverse=True)
+        # =========================
+        # DIVERSITY SORTING (Fixing the Fake ToT)
+        # =========================
+        diverse_branches = []
+        for nb in sorted(new_branches, key=lambda x: x["score"], reverse=True):
+            # Check if this branch's trajectory is too similar to one we already kept
+            is_redundant = False
+            for kept_b in diverse_branches:
+                kept_history = set(kept_b["history"])
+
+                nb_history = set(nb["history"])
+                # Prevent division by zero
+                if not nb_history or not kept_history:
+                    continue
+                    
+                # Calculate Jaccard-style overlap of nodes
+                overlap = len(nb_history & kept_history) / max(len(nb_history), 1)
+                
+                if overlap > 0.80: # If they share >80% of the same path, it's a clone
+                    is_redundant = True
+                    break
+            
+            if not is_redundant:
+                diverse_branches.append(nb)
+                
+            if len(diverse_branches) >= self.max_beam:
+                break
+                
+        # Fallback if diversity killed too many: just take the top scores
+        if len(diverse_branches) < self.beam_size:
+            diverse_branches = sorted(new_branches, key=lambda x: x["score"], reverse=True)[:self.beam_size]
+
+        self.branches = diverse_branches[:self.beam_size]
+
+        
 
         # =========================
         # Adaptive Beam Logic
@@ -777,22 +784,22 @@ Return JSON:
 
         avg_progress = sum(all_progress) / len(all_progress) if all_progress else 0
 
-        if avg_progress < 0.05:
-            self.high_progress_streak = 0
-        
-            self.beam_size = min(
-                self.beam_size + 1,
-                self.max_beam
-            )
+        # If the problem has fewer than 20 premises, NEVER collapse the beam. 
+        # Keep brainstorming multiple paths for the Solver!
+        if len(self.gs.nodes) < 20:
+            self.beam_size = self.max_beam
         else:
-            self.high_progress_streak += 1
-            if self.high_progress_streak >= 2:
-                self.beam_size = 1
+            if avg_progress < 0.05:
+                self.high_progress_streak = 0
+                self.beam_size = min(self.beam_size + 1, self.max_beam)
+            else:
+                self.high_progress_streak += 1
+                if self.high_progress_streak >= 2:
+                    self.beam_size = 1
+                    
         mode = "CoT" if self.beam_size == 1 else "ToT"
 
         print(f"[Step {self.step_count}] Mode: {mode}, Beam: {self.beam_size}")
-        
-        self.branches = new_branches[:self.beam_size]
 
         return "CONTINUE", None
 
@@ -813,34 +820,37 @@ Return JSON:
                 print("\n🌐 Adaptive GoT Triggered")
                 self.got_merge()
     
-            if status == "CANDIDATE_FOUND":
-    
-                return {
-                    "candidate_proof_found": True,
-                    "final_node_id": branch["last_node"],
-                    "path": branch["history"],
-                    "candidate_branch": branch,
-                    "steps": self.steps_trace,
-                    "graph_state_summary": {
-                        "num_nodes": len(self.gs.nodes),
-                        "num_edges": len(self.gs.edges),
-                        "num_branches": len(self.branches)
-                    }
-                }
-    
             if status == "DEAD":
                 break
     
+        ranked_branches = sorted(
+            self.branches,
+            key=lambda b: (
+                b["score"]
+                + 0.25 * b.get("candidate_score", 0.0)
+            ),
+            reverse=True
+        )
+        
+        top_branches = ranked_branches[:3]
+        
         final_node = None
-    
-        if len(self.branches) > 0:
-            final_node = self.branches[0]["last_node"]
-    
+        
+        if top_branches:
+            final_node = top_branches[0]["last_node"]
+        
         return {
-            "candidate_proof_found": False,
+            "candidate_support_found": any(
+                "candidate_score" in b
+                for b in top_branches
+            ),
             "final_node_id": final_node,
-            "path": [],
-            "candidate_branch": None,
+            "top_branches": top_branches,
+            "support_branch": (
+                top_branches[0]
+                if top_branches
+                else None
+            ),
             "steps": self.steps_trace,
             "graph_state_summary": {
                 "num_nodes": len(self.gs.nodes),
@@ -930,7 +940,7 @@ Return JSON:
                 res = self.llm(prompt)
                 
     
-                thought = res.get("thought", "").strip()
+                thought = res.get("thought", res.get("deduction", "")).strip()
                 confidence = res.get("confidence", 0.0)
     
                 if not thought:
@@ -949,17 +959,11 @@ Return JSON:
                 logic = self._logical_relation_score(thought)
 
                 logic_score = logic["score"]
-
-                coverage = self._goal_literal_coverage(
-                    thought
-                )
                 
                 score = (
-                    0.30 * confidence
-                    + 0.20 * relevance
-                    + 0.15 * max(progress, 0)
-                    + 0.15 * logic_score
-                    + 0.20 * coverage
+                    0.45 * confidence
+                    + 0.35 * relevance
+                    + 0.20 * logic_score
                 )
 
                 print("\n🔀 GoT RESPONSE:")
@@ -1072,3 +1076,35 @@ Return JSON:
                     break
     
         return False
+
+    def _log_step_event(
+        self,
+        branch,
+        thought,
+        score,
+        confidence,
+        progress,
+        logic_score,
+        accepted,
+        reason=None
+    ):
+    
+        print("\n" + "="*60)
+    
+        print(
+            f"[Step {self.step_count}] "
+            f"{'ACCEPTED' if accepted else 'REJECTED'}"
+        )
+    
+        print(f"Thought      : {thought}")
+        print(f"Score        : {round(score, 3)}")
+        print(f"Confidence   : {round(confidence, 3)}")
+        print(f"Progress     : {round(progress, 3)}")
+        print(f"Logic Score  : {round(logic_score, 3)}")
+    
+        if reason:
+            print(f"Reason       : {reason}")
+    
+        print(f"Branch Depth : {len(branch['history'])}")
+    
+        print("="*60)

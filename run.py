@@ -8,6 +8,23 @@ Flow:
 4. Run Orchestrator
 5. Print results
 """
+
+# =========================
+# LOGGING CONFIG
+# =========================
+
+VERBOSE_LLM = False
+VERBOSE_NLI = False
+VERBOSE_PROMPTS = False
+VERBOSE_TRANSLATOR = True
+
+# =========================
+# CONFIG
+# =========================
+
+INPUT_FILE = "dataset/active/folio.jsonl"
+NUM_EXAMPLES = 15
+
 import os
 import json
 from typing import Dict, Any, List
@@ -37,7 +54,7 @@ print("Model loaded!")
 def embed_fn(text: str) -> list[float]:
     """Takes a string and returns a list of floats (the vector)."""
     if not text:
-        return [0.0] * 384 # MiniLM uses 384 dimensions
+        return [0.0] * embed_model.get_sentence_embedding_dimension() # MiniLM uses 384 dimensions
     # .tolist() converts the numpy array to a standard Python list
     return embed_model.encode(text).tolist()
 
@@ -54,20 +71,19 @@ def nli_score(premise: str, hypothesis: str):
         [(premise, hypothesis)],
         apply_softmax=True
     )[0]
-    print(scores)
+    if VERBOSE_NLI:
+        print("\n[NLI]")
+        print({
+            "contradiction": round(float(scores[0]), 3),
+            "neutral": round(float(scores[1]), 3),
+            "entailment": round(float(scores[2]), 3)
+        })
 
     return {
         "contradiction": float(scores[0]),
         "neutral": float(scores[1]),
         "entailment": float(scores[2])
     }
-    
-# =========================
-# CONFIG
-# =========================
-
-INPUT_FILE = "dataset/active/folio.jsonl"
-NUM_EXAMPLES = 3
 
 
 # =========================
@@ -101,7 +117,8 @@ def clean_json(raw: str):
 def llm_wrapper(
     prompt: str,
     context: Dict[str, Any] = None,
-    system_prompt: str = None
+    system_prompt: str = None,
+    temperature=0.2
 ):
 
     default_system = """
@@ -116,15 +133,18 @@ Strictly return JSON:
 """
     system = system_prompt or default_system
     
-    print("\n" + "-"*60)
-    print("🧠 LLM PROMPT:")
-    print(truncate(prompt))
-
-    raw = clean_json(call_ollama(prompt, system=system))
-
-    print("\n🤖 LLM RESPONSE:")
-    print(raw)
-    print("-"*60)
+    if VERBOSE_LLM:
+        print("\n" + "-"*60)
+        if VERBOSE_PROMPTS:
+            print("🧠 PROMPT:")
+            print(truncate(prompt))
+            
+    raw = clean_json(call_ollama(prompt, system=system, temperature=temperature))
+    
+    if VERBOSE_LLM:
+        print("\n🤖 RESPONSE:")
+        print(raw)
+        print("-"*60)
 
     try:
         parsed = json.loads(raw)
@@ -201,6 +221,13 @@ def run():
     for idx, ex in enumerate(examples):
         print("\n" + "="*80)
         print(f"Example {idx+1}")
+        print("\n📌 QUERY:")
+        print(ex["input"]["query"]["text"])
+        
+        print("\n📚 PREMISES:")
+        
+        for i, premise in enumerate(ex["input"]["premises"], 1):
+            print(f"p{i}: {premise['text']}")
         print("="*80)
 
 
@@ -223,6 +250,8 @@ def run():
             result = cached["orchestrator_result"]
         
             gs = GraphState(ex)
+            gs.nodes = cached["graph_state"]["nodes"]
+            gs.edges = cached["graph_state"]["edges"]
         
         else:
         
@@ -254,8 +283,8 @@ def run():
 
         print("\nFinal Result:")
         print(
-            "Candidate Proof Found:",
-            result["candidate_proof_found"]
+            "Candidate Support Found:",
+            result["candidate_support_found"]
         )
         print("Final Node:", result["final_node_id"])
 
@@ -272,26 +301,38 @@ def run():
 
 
         # =========================
-        # Translator Stage
+        # Translator Stage (run.py)
         # =========================
         
-        if result["candidate_branch"] is not None:
+        top_branches = result.get("top_branches", [])
         
+        if not top_branches:
+            print("\n⚠️ No viable branches found.")
+            print("Skipping translator.")
+        else:
             print("\n" + "="*80)
             print("🔤 TRANSLATOR PIPELINE")
             print("="*80)
         
-            translator = Translator(
-                graph_state=gs,
-                candidate_branch=result["candidate_branch"],
-                llm_fn=llm_wrapper
-            )
-        
-            formal_package = translator.run()
-        
-        else:
-            print("\n⚠️ No candidate branch found.")
-            print("Skipping translator.")
+            # Loop through ALL top branches to prep them for the Solver
+            for i, branch in enumerate(top_branches):
+                print(f"\n🏆 Translating Top Branch {i+1}")
+                print("Score:", round(branch["score"], 3))
+                print("Depth:", len(branch["history"]))
+            
+                translator = Translator(
+                    graph_state=gs,
+                    candidate_branch=branch,
+                    llm_fn=llm_wrapper
+                )
+                try:
+                    formal_package = translator.run()
+                except Exception as e:
+                    print("\n❌ Translator failed:")
+                    print(str(e))
+                    continue
+                
+                # NOTE: You will eventually pass `formal_package` to your Prover9 Solver here!
 
 
 # =========================
