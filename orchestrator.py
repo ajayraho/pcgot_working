@@ -2,10 +2,7 @@ from typing import Dict, Any, List
 import re
 import math
 import copy
-
-
-REPETITION_THRESHOLD = 0.97
-GOAL_CONVERGENCE_THRESHOLD = 0.80
+from config import *
 
 # =========================
 # Helpers (plug your embed fn here)
@@ -35,7 +32,7 @@ class Orchestrator:
 
         # runtime
         self.step_count = 0
-        self.max_steps = 10
+        self.max_steps = MAX_STEPS
 
         # cache embeddings
         self.node_embeddings = {}
@@ -66,8 +63,8 @@ class Orchestrator:
         self.query_emb = self.embed(self.query)
 
         # beam
-        self.beam_size = 1
-        self.max_beam = 3
+        self.beam_size = INITIAL_BEAM_SIZE
+        self.max_beam = MAX_BEAM_SIZE
 
         self.branches = [
             {
@@ -86,13 +83,12 @@ class Orchestrator:
         # =========================
         # GoT config
         # =========================
-        self.enable_adaptive_got = True
-        self.got_similarity_threshold = 0.55
-        self.got_min_branch_score = 0.5
+        self.enable_adaptive_got = ENABLE_ADAPTIVE_GOT
+        self.got_similarity_threshold = GOT_SIMILARITY_THRESHOLD
+        self.got_min_branch_score = GOT_MIN_BRANCH_SCORE
+        self.max_got_pairs = MAX_GOT_PAIRS
 
         self.nli = nli_fn
-
-        self.max_got_pairs = 2
 
         self.high_progress_streak = 0
 
@@ -284,8 +280,8 @@ Return ONLY JSON:
         )
 
         combined_semantic = (
-            0.6 * full_query_sim
-            + 0.4 * target_sim
+            SUPPORT_SEMANTIC_WEIGHT * full_query_sim
+            + SUPPORT_TARGET_WEIGHT * target_sim
         )
         # =========================
         # logical relation
@@ -304,16 +300,16 @@ Return ONLY JSON:
             self._normalize(thought).split()
         )
     
-        concise = len(thought_words) < 40
+        concise = len(thought_words) < MAX_SUPPORT_WORDS
     
         # =========================
         # first-stage filter
         # =========================
     
         if not (
-            combined_semantic > 0.68
-            and entailment > 0.35
-            and contradiction < 0.40
+            combined_semantic > MIN_SUPPORT_SEMANTIC
+            and entailment > MIN_SUPPORT_ENTAILMENT
+            and contradiction < MAX_SUPPORT_CONTRADICTION
             and concise
         ):
             return False
@@ -440,9 +436,9 @@ Return ONLY JSON:
     
             # final retrieval score
             score = (
-                0.5 * query_score
-                + 0.3 * current_score
-                - 0.2 * redundancy_penalty
+                NODE_QUERY_RELEVANCE_WEIGHT * query_score
+                + NODE_CURRENT_REASONING_WEIGHT * current_score
+                - NODE_REDUNDANCY_PENALTY_WEIGHT * redundancy_penalty
             )
     
             scored.append((nid, score))
@@ -456,7 +452,7 @@ Return ONLY JSON:
             if nid not in selected:
                 selected.append(nid)
     
-            if len(selected) >= 6:
+            if len(selected) >= MAX_SELECTED_NODES:
                 break
     
         return selected
@@ -540,7 +536,10 @@ Return JSON:
             node_depth = max(parent_depths) + 1 if parent_depths else 1
             
             # Decay trust by 15% for every generation past the first derivation
-            trust_decay = max(0.65, 0.92 ** (node_depth - 1))
+            trust_decay = max(
+                MIN_TRUST_DECAY,
+                TRUST_DECAY_BASE ** (node_depth - 1)
+            )
 
             emb = self.embed(thought)
 
@@ -549,7 +548,7 @@ Return JSON:
             # ECHO PENALTY: Prevent Query Copying
             # =========================
             sim_to_full_query = cosine(emb, self.query_emb)
-            if sim_to_full_query > 0.985:
+            if sim_to_full_query > MAX_QUERY_SIMILARITY:
                 self.steps_trace.append({
                     "step_index": self.step_count,
                     "strategy": "CoT" if self.beam_size == 1 else "ToT",
@@ -581,7 +580,7 @@ Return JSON:
             # The thought MUST mathematically resemble at least one original premise
             premise_support = max(cosine(emb, p_emb) for p_emb in self.premise_embeddings)
             
-            if premise_support < 0.45:
+            if premise_support < MIN_PREMISE_GROUNDING:
                 self.steps_trace.append({
                     "step_index": self.step_count,
                     "strategy": "CoT" if self.beam_size == 1 else "ToT",
@@ -610,10 +609,10 @@ Return JSON:
 
             # Apply trust decay ONLY to the LLM's confidence, not the hard metrics
             score = (
-                0.35 * (confidence * trust_decay)
-                + 0.25 * relevance
-                + 0.15 * max(progress, 0)
-                + 0.10 * logic_score
+                CONFIDENCE_WEIGHT * (confidence * trust_decay)
+                + RELEVANCE_WEIGHT * relevance
+                + PROGRESS_WEIGHT * max(progress, 0)
+                + LOGIC_WEIGHT * logic_score
             )
             print(f"   ⚙️ [Branch Eval] {thought}")
             print(f"      Score: {round(score, 3)} | Trust: {round(trust_decay, 2)} | Logic: {round(logic_score, 2)}")
@@ -648,7 +647,7 @@ Return JSON:
             
                 continue
 
-            if score < 0.3:
+            if score < MIN_BRANCH_SCORE:
                 self.steps_trace.append({
                     "step_index": self.step_count,
                     "strategy": "CoT" if self.beam_size == 1 else "ToT",
@@ -760,7 +759,7 @@ Return JSON:
                 # Calculate Jaccard-style overlap of nodes
                 overlap = len(nb_history & kept_history) / max(len(nb_history), 1)
                 
-                if overlap > 0.80: # If they share >80% of the same path, it's a clone
+                if overlap > MAX_BRANCH_OVERLAP: # If they share >80% of the same path, it's a clone
                     is_redundant = True
                     break
             
@@ -786,15 +785,15 @@ Return JSON:
 
         # If the problem has fewer than 20 premises, NEVER collapse the beam. 
         # Keep brainstorming multiple paths for the Solver!
-        if len(self.gs.nodes) < 20:
+        if len(self.gs.nodes) < SMALL_GRAPH_NODE_LIMIT:
             self.beam_size = self.max_beam
         else:
-            if avg_progress < 0.05:
+            if avg_progress < LOW_PROGRESS_THRESHOLD:
                 self.high_progress_streak = 0
                 self.beam_size = min(self.beam_size + 1, self.max_beam)
             else:
                 self.high_progress_streak += 1
-                if self.high_progress_streak >= 2:
+                if self.high_progress_streak >= HIGH_PROGRESS_STREAK_LIMIT:
                     self.beam_size = 1
                     
         mode = "CoT" if self.beam_size == 1 else "ToT"
@@ -961,16 +960,16 @@ Return JSON:
                 logic_score = logic["score"]
                 
                 score = (
-                    0.45 * confidence
-                    + 0.35 * relevance
-                    + 0.20 * logic_score
+                    GOT_CONFIDENCE_WEIGHT * confidence
+                    + GOT_RELEVANCE_WEIGHT * relevance
+                    + GOT_LOGIC_WEIGHT * logic_score
                 )
 
                 print("\n🔀 GoT RESPONSE:")
                 print(thought)
                 print("Score:", round(score, 3))
                 
-                if score < 0.5:
+                if score < MIN_GOT_SCORE:
                     continue
     
                 # =========================
@@ -1069,7 +1068,7 @@ Return JSON:
                 # ideal GoT zone:
                 # not too similar
                 # not too unrelated
-                if 0.20 < sim < self.got_similarity_threshold:
+                if MIN_GOT_SIMILARITY < sim < self.got_similarity_threshold:
                     return True
     
                 if checked >= 3:

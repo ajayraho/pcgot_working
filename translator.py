@@ -19,23 +19,13 @@ IMPORTANT:
 import os
 import json
 from typing import Dict, Any, List
-
+from config import *
 
 # ============================================================
 # CONFIG
 # ============================================================
 
 OUTPUT_DIR = "dataset/translated"
-
-MAX_GLOSSARY_RETRIES = 3
-MAX_TRANSLATION_RETRIES = 3
-
-MAX_PREVIOUS_TRANSLATIONS = 5
-
-DEFAULT_CONFIDENCE = 0.5
-
-TRANSLATOR_LLM_TEMPERATURE = 0.1
-TRANSLATOR_TOP_P = 0.3
 
 SYSTEM_PROMPT = """You are a STRICT, LOW-CREATIVITY formal logic translator.
 Your ONLY job is to convert exact English sentences into First-Order Logic (FOL).
@@ -250,11 +240,11 @@ Return ONLY valid JSON:
         """
 
         node_text = node["text"]
-
-        prev_context = "\n".join([
-            f"{x['node_id']}: {x['fol']}"
-            for x in previous_translations[-MAX_PREVIOUS_TRANSLATIONS:]
-        ])
+        if ENABLE_PREVIOUS_TRANSLATION_CONTEXT:
+            prev_context = "\n".join([
+                f"{x['node_id']}: {x['fol']}"
+                for x in previous_translations[-MAX_PREVIOUS_TRANSLATIONS:]
+            ])
 
         glossary_json = json.dumps(
             self.glossary,
@@ -300,7 +290,7 @@ Return ONLY valid JSON:
         fol = parsed.get("fol", "").strip()
 
         if not fol:
-            fol = f"UNPARSEABLE({node['node_id']})"
+            fol = f"{UNPARSEABLE_TOKEN}({node['node_id']})"
 
         translation = {
             "node_id": node["node_id"],
@@ -387,7 +377,7 @@ Return ONLY valid JSON:
         fol = parsed.get("fol", "").strip()
 
         if not fol:
-            fol = "UNPARSEABLE_QUERY"
+            fol = f"{UNPARSEABLE_QUERY_TOKEN}"
 
         return {
             "text": self.query,
@@ -523,32 +513,33 @@ Return ONLY valid JSON:
     # ============================================================
 
     def run(self):
-
-        print("\n" + "="*60)
-        print("🔤 TRANSLATOR START")
-        print("="*60)
+        if VERBOSE_TRANSLATOR:
+            print("\n" + "="*60)
+            print("🔤 TRANSLATOR START")
+            print("="*60)
 
         # 1. proof path
         self.extract_proof_path()
-
-        print("\n📌 Proof Path:")
-        for x in self.proof_path:
-            print(f"{x['node_id']} -> {x['text']}")
+        if VERBOSE_TRANSLATOR:
+            print("\n📌 Proof Path:")
+            for x in self.proof_path:
+                print(f"{x['node_id']} -> {x['text']}")
 
         # 2. glossary
         self.build_glossary()
 
-        print("\n📚 Glossary:")
-        print(json.dumps(self.glossary, indent=2))
+        if VERBOSE_GLOSSARY:
+            print("\n📚 Glossary:")
+            print(json.dumps(self.glossary, indent=2))
 
         # 3. translations
         self.translate_proof()
-
-        print("\n🧠 FOL Translations:")
-        for x in self.translations:
-            print(f"\n{x['node_id']}")
-            print("TEXT:", x["text"])
-            print("FOL :", x["fol"])
+        if VERBOSE_TRANSLATIONS:
+            print("\n🧠 FOL Translations:")
+            for x in self.translations:
+                print(f"\n{x['node_id']}")
+                print("TEXT:", x["text"])
+                print("FOL :", x["fol"])
 
         # 4. final package
         package = self.build_package()
