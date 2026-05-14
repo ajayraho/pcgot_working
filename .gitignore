@@ -38,6 +38,9 @@ dataset/*.tar
 *.out
 *.err
 
+logs/
+results/
+
 # Compiled binaries
 *.dll
 *.dylib
