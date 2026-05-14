@@ -24,7 +24,7 @@ def run():
     time.sleep(5)
 
 
-def call_ollama(prompt: str, system: str = "", retries: int = 8, temperature=0.2, model="gpt-oss") -> str:
+def call_ollama(prompt: str, system: str = "", retries: int = 8, temperature=0.2, model="gpt-oss", top_p=1) -> str:
     """
     This function sends a prompt to the Ollama API, with retries in case of failure.
     It returns only the cleaned response text (discarding the thinking part).
@@ -56,7 +56,7 @@ def call_ollama(prompt: str, system: str = "", retries: int = 8, temperature=0.2
                     "stream": False,  # Disable streaming for simplicity
                     "max_tokens": 200,  # Adjust max tokens as needed
                     "temperature": temperature,  # You can tweak temperature or other params
-                    "top_p": 1,
+                    "top_p": top_p,
                     "frequency_penalty": 0,
                     "presence_penalty": 0,
                     "options": {

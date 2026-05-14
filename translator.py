@@ -35,10 +35,22 @@ MAX_PREVIOUS_TRANSLATIONS = 5
 DEFAULT_CONFIDENCE = 0.5
 
 TRANSLATOR_LLM_TEMPERATURE = 0.1
+TRANSLATOR_TOP_P = 0.3
 
-SYSTEM_PROMPT = "You are a STRICT, LOW-CREATIVITY formal logic translator. Your ONLY job is to convert exact English sentences into First-Order Logic (FOL)"
+SYSTEM_PROMPT = """You are a STRICT, LOW-CREATIVITY formal logic translator.
+Your ONLY job is to convert exact English sentences into First-Order Logic (FOL).
 
-SYSTEM_PROMPT_GLOSSARY = "You are a symbolic glossary generator."
+CRITICAL RULES:
+1. HIGH FIDELITY: Translate EXACTLY what is written. Do not infer unstated facts.
+2. ONTOLOGY STRICTNESS: You MUST use the exact predicates provided in the Symbolic Glossary. Do NOT invent aliases (e.g., if the glossary has LocatedIn, do NOT invent BuiltIn).
+3. IDENTITY: If a sentence states two distinct entities are the exact same thing, you MUST use the equals sign (e.g., EmmetBuilding = BlakeMcFallBuilding).
+4. ARITY CONSISTENCY: A predicate MUST always take the exact same number of arguments across all translations. Do NOT mix Predicate(x) and Predicate(x, y). Keep argument counts strictly uniform.
+5. NO PARAPHRASING: Preserve the exact structural meaning.
+6. If a sentence is too complex to translate directly, return "UNPARSEABLE". Never invent logic to make it fit.
+"""
+
+SYSTEM_PROMPT_GLOSSARY = """You are a STRICT symbolic glossary generator.
+Your job is to extract exact predicates and entities. Do NOT invent aliases. Unify identical concepts under a single predicate name."""
 # ============================================================
 # TRANSLATOR
 # ============================================================
@@ -166,9 +178,9 @@ Reasoning Path:
 {joined}
 
 Task:
-Extract canonical entities and predicates from the proof trajectory.
-Extract all entities and logical predicates present in BOTH the Reasoning Path AND the Original Query.
-It is CRITICAL that every distinct concept in the Original Query has a corresponding predicate.
+Extract ALL unique entities and logical predicates from the Original Query, the Original Premises, AND the Reasoning Path. 
+You MUST provide a comprehensive vocabulary that covers EVERY distinct concept mentioned across all three text blocks. 
+Do not leave any concept behind.
 
 Rules:
 - Prefer short reusable predicate names
@@ -199,7 +211,7 @@ Return ONLY valid JSON:
 }}
 """
 
-        res = self.llm(prompt, system_prompt=SYSTEM_PROMPT_GLOSSARY, temperature=TRANSLATOR_LLM_TEMPERATURE)
+        res = self.llm(prompt, system_prompt=SYSTEM_PROMPT_GLOSSARY, temperature=TRANSLATOR_LLM_TEMPERATURE, top_p=TRANSLATOR_TOP_P)
 
         parsed = self._clean_json(res)
 
@@ -282,7 +294,7 @@ Return ONLY valid JSON:
 }}
 """
 
-        res = self.llm(prompt, system_prompt=SYSTEM_PROMPT, temperature=TRANSLATOR_LLM_TEMPERATURE)
+        res = self.llm(prompt, system_prompt=SYSTEM_PROMPT, temperature=TRANSLATOR_LLM_TEMPERATURE, top_p=TRANSLATOR_TOP_P)
 
         parsed = self._clean_json(res)
         fol = parsed.get("fol", "").strip()
@@ -294,6 +306,7 @@ Return ONLY valid JSON:
             "node_id": node["node_id"],
             "text": node_text,
             "fol": fol,
+            "role": node.get("role", "derived"),
             "confidence": parsed.get(
                 "confidence",
                 DEFAULT_CONFIDENCE
@@ -354,10 +367,12 @@ Query:
 "{self.query}"
 
 Rules:
-- Reuse glossary predicates EXACTLY
-- Preserve query meaning exactly
-- Use concise FOL
-- Do NOT explain
+- ONTOLOGY STRICTNESS: Reuse glossary predicates EXACTLY. Do NOT invent new predicates.
+- ARITY CONSISTENCY: You must use the exact same number of arguments every time you use a specific predicate.
+- NO INFERENCE: Do not add logic that is not explicitly stated in the text.
+- IDENTITY: If the sentence declares two things are the same, use '=' (e.g., x = y).
+- If the sentence cannot be translated cleanly, output "UNPARSEABLE".
+- Output ONLY valid JSON.
 
 Return ONLY valid JSON:
 
@@ -366,7 +381,7 @@ Return ONLY valid JSON:
 }}
 """
 
-        res = self.llm(prompt, system_prompt=SYSTEM_PROMPT, temperature=TRANSLATOR_LLM_TEMPERATURE)
+        res = self.llm(prompt, system_prompt=SYSTEM_PROMPT, temperature=TRANSLATOR_LLM_TEMPERATURE, top_p=TRANSLATOR_TOP_P)
 
         parsed = self._clean_json(res)
         fol = parsed.get("fol", "").strip()

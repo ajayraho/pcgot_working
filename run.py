@@ -13,19 +13,27 @@ Flow:
 # LOGGING CONFIG
 # =========================
 
-VERBOSE_LLM = False
-VERBOSE_NLI = False
-VERBOSE_PROMPTS = False
+VERBOSE_LLM = True
+VERBOSE_NLI = True
+VERBOSE_PROMPTS = True
+VERBOSE_SUMMARY = True
 VERBOSE_TRANSLATOR = True
+VERBOSE_EXAMPLE_PREAMBLE = False
 
 # =========================
 # CONFIG
 # =========================
 
 INPUT_FILE = "dataset/active/folio.jsonl"
-NUM_EXAMPLES = 15
+NUM_EXAMPLES = 50
+ORCH_OUTPUT_DIR = "dataset/orchestrator_outputs"
+TRANSLATED_DIR = "dataset/translated"
+RESULTS_DIR = "results"
+LOGS_DIR = "logs"
 
 import os
+RESULTS_CSV = os.path.join(RESULTS_DIR, "results.csv")
+
 import json
 from typing import Dict, Any, List
 
@@ -37,8 +45,10 @@ from sentence_transformers import (
     CrossEncoder
 )
 from translator import Translator
-
-ORCH_OUTPUT_DIR = "dataset/orchestrator_outputs"
+from solver import solve_three_way_entailment
+import csv
+import sys
+from datetime import datetime
 
 # Load the tiny, lightning-fast embedding model (it will download once and run locally)
 print("Loading embedding model...")
@@ -118,7 +128,8 @@ def llm_wrapper(
     prompt: str,
     context: Dict[str, Any] = None,
     system_prompt: str = None,
-    temperature=0.2
+    temperature=0.2,
+    top_p=1
 ):
 
     default_system = """
@@ -139,7 +150,7 @@ Strictly return JSON:
             print("🧠 PROMPT:")
             print(truncate(prompt))
             
-    raw = clean_json(call_ollama(prompt, system=system, temperature=temperature))
+    raw = clean_json(call_ollama(prompt, system=system, temperature=temperature,top_p=top_p))
     
     if VERBOSE_LLM:
         print("\n🤖 RESPONSE:")
@@ -214,25 +225,103 @@ def save_orchestrator_output(example, graph_state, result):
     print("\n💾 Saved orchestrator artifact:")
     print(save_path)
 
-def run():
 
+class TeeLogger:
+
+    def __init__(self, filepath, silent_terminal=False):
+
+        self.silent_terminal = silent_terminal
+
+        self.terminal = sys.stdout
+
+        self.log = open(
+            filepath,
+            "w",
+            encoding="utf-8",
+            buffering=1
+        )
+
+    def write(self, message):
+
+        if not self.silent_terminal:
+            self.terminal.write(message)
+
+        self.log.write(message)
+
+    def flush(self):
+
+        if not self.silent_terminal:
+            self.terminal.flush()
+
+        self.log.flush()
+def log_section(title, char="="):
+
+    width = 80
+
+    print("\n")
+    print(char * width)
+
+    centered = f" {title} "
+
+    pad = max(0, (width - len(centered)) // 2)
+
+    line = (
+        char * pad
+        + centered
+        + char * (width - pad - len(centered))
+    )
+
+    print(line)
+
+    print(char * width)
+
+
+def run():
+    os.makedirs(LOGS_DIR, exist_ok=True)
+
+    timestamp = datetime.now().strftime(
+        "%d%m_%H%M"
+    )
+    
+    log_path = os.path.join(
+        LOGS_DIR,
+        f"log_{timestamp}.txt"
+    )
+    
+    sys.stdout = TeeLogger(
+        log_path,
+        silent_terminal=True
+    )
+    
+    print(f"\n📝 Live logs:")
+    print(log_path)
+    
+    os.makedirs(RESULTS_DIR, exist_ok=True)
     examples = load_examples(INPUT_FILE, NUM_EXAMPLES)
 
+    if not os.path.exists(RESULTS_CSV):
+        with open(RESULTS_CSV,"w",newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["example_id", "matched", "true", "predicted", "branch_index", "solver_status", "z3_result", "branch_score", "branch_depth", "num_premises", "query_fol", "translation_cached", "orchestrator_cached"])
     for idx, ex in enumerate(examples):
-        print("\n" + "="*80)
-        print(f"Example {idx+1}")
-        print("\n📌 QUERY:")
-        print(ex["input"]["query"]["text"])
+        sys.__stdout__.write(
+            f"\rProcessed {idx+1}/{NUM_EXAMPLES}"
+        )
         
-        print("\n📚 PREMISES:")
-        
-        for i, premise in enumerate(ex["input"]["premises"], 1):
-            print(f"p{i}: {premise['text']}")
-        print("="*80)
-
-
+        sys.__stdout__.flush()
 
         example_id = ex.get("example_id", "unknown")
+        
+        log_section(f"EXAMPLE {idx+1} | ID {example_id}")
+        if VERBOSE_EXAMPLE_PREAMBLE:
+            print("\n📌 QUERY:")
+            print(ex["input"]["query"]["text"])
+            
+            print("\n📚 PREMISES:")
+            
+            for i, premise in enumerate(ex["input"]["premises"], 1):
+                print(f"p{i}: {premise['text']}")
+            print("="*80)
 
         orch_path = os.path.join(
             ORCH_OUTPUT_DIR,
@@ -278,61 +367,159 @@ def run():
 
         
         # 4. Print
-        print("\nQuery:")
-        print(gs.get_query_text())
-
-        print("\nFinal Result:")
-        print(
-            "Candidate Support Found:",
-            result["candidate_support_found"]
-        )
-        print("Final Node:", result["final_node_id"])
-
-        print("\nSteps:")
-        for step in result["steps"]:
-            print(f"\nStep {step['step_index']}")
-            print("Strategy:", step["strategy"])
-            print("Accepted:", step["accepted"])
-            print("Thought:", step["proposal"].get("thought") if step["proposal"] else None)
-            print("Score:", round(step["final_score"], 3))
-
-        print("\nGraph Summary:")
-        print(result["graph_state_summary"])
+        if VERBOSE_SUMMARY:
+            log_section(f"EXAMPLE {idx+1} COMPLETE", "#")
+            print("\nQuery:")
+            print(gs.get_query_text())
+    
+            print("\nFinal Result:")
+            print(
+                "Candidate Support Found:",
+                result["candidate_support_found"]
+            )
+            print("Final Node:", result["final_node_id"])
+    
+            print("\nSteps:")
+            for step in result["steps"]:
+                print(f"\nStep {step['step_index']}")
+                print("Strategy:", step["strategy"])
+                print("Accepted:", step["accepted"])
+                print("Thought:", step["proposal"].get("thought") if step["proposal"] else None)
+                print("Score:", round(step["final_score"], 3))
+    
+            print("\nGraph Summary:")
+            print(result["graph_state_summary"])
+            print("#" * 80)
 
 
         # =========================
-        # Translator Stage (run.py)
+        # TRANSLATOR + SOLVER
         # =========================
-        
+
+        os.makedirs(TRANSLATED_DIR, exist_ok=True)
+
         top_branches = result.get("top_branches", [])
-        
+
         if not top_branches:
             print("\n⚠️ No viable branches found.")
-            print("Skipping translator.")
-        else:
-            print("\n" + "="*80)
-            print("🔤 TRANSLATOR PIPELINE")
-            print("="*80)
-        
-            # Loop through ALL top branches to prep them for the Solver
-            for i, branch in enumerate(top_branches):
-                print(f"\n🏆 Translating Top Branch {i+1}")
-                print("Score:", round(branch["score"], 3))
-                print("Depth:", len(branch["history"]))
-            
+            continue
+
+        log_section("TRANSLATOR + SOLVER","=")
+
+        for i, branch in enumerate(top_branches):
+
+            print(f"\n🏆 Branch {i+1}")
+            print("Score:", round(branch["score"], 3))
+            print("Depth:", len(branch["history"]))
+
+            translated_path = os.path.join(
+                TRANSLATED_DIR,
+                f"{example_id}_branch{i+1}.json"
+            )
+
+            # =====================================================
+            # LOAD CACHED TRANSLATION
+            # =====================================================
+
+            if os.path.exists(translated_path):
+
+                print("\n📂 Found cached translation.")
+                print("Skipping translator.")
+
+                with open(translated_path, "r") as f:
+                    formal_package = json.load(f)
+
+            else:
+
                 translator = Translator(
                     graph_state=gs,
                     candidate_branch=branch,
                     llm_fn=llm_wrapper
                 )
+
                 try:
                     formal_package = translator.run()
+
                 except Exception as e:
                     print("\n❌ Translator failed:")
                     print(str(e))
                     continue
-                
-                # NOTE: You will eventually pass `formal_package` to your Prover9 Solver here!
+
+                with open(translated_path, "w") as f:
+                    json.dump(formal_package, f, indent=2)
+
+                print("\n💾 Saved translation:")
+                print(translated_path)
+
+            # =====================================================
+            # SOLVER
+            # =====================================================
+
+            log_section("SYMBOLIC SOLVER", "-")
+
+            premises = []
+
+            for t in formal_package["translations"]:
+
+                if t.get("role") == "premise":
+
+                    fol = t.get("fol")
+
+                    if fol:
+                        premises.append(fol)
+
+            query_fol = (
+                formal_package
+                .get("query", {})
+                .get("fol")
+            )
+
+            if not query_fol:
+                print("\n⚠️ Missing query FOL.")
+                continue
+
+            print("\n📚 PREMISES:")
+            for p in premises:
+                print(p)
+
+            print("\n🎯 QUERY:")
+            print(query_fol)
+
+            try:
+
+                solver_result = solve_three_way_entailment(
+                    premises=premises,
+                    query=query_fol
+                )
+
+            except Exception as e:
+
+                print("\n❌ Solver failed:")
+                print(str(e))
+                continue
+
+            print("\n🧠 Solver Result:")
+            print(solver_result)
+
+            predicted = solver_result["status"]
+
+            gold = ex["target"]["label"]
+
+            print("\n📌 FINAL COMPARISON")
+            print("Predicted :", predicted)
+            print("Gold      :", gold)
+
+            if predicted == gold:
+                print("✅ MATCH")
+            else:
+                print("❌ MISMATCH")
+
+            matched = predicted == gold
+
+            with open(RESULTS_CSV, "a", newline="", buffering=1) as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    example_id, matched, gold, predicted, i + 1,                      solver_result.get("status"), solver_result.get("z3_result"), round(branch["score"], 4), len(branch["history"]), len(premises), query_fol])
 
 
 # =========================
