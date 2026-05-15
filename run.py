@@ -21,18 +21,24 @@ VERBOSE_TRANSLATOR = True
 VERBOSE_EXAMPLE_PREAMBLE = False
 
 # =========================
-# CONFIG
+# CONFIG (PARALLEL RUN SETUP)
 # =========================
+START_IDX = 0
+END_IDX = 100
 
 INPUT_FILE = "dataset/active/folio.jsonl"
-NUM_EXAMPLES = 50
 ORCH_OUTPUT_DIR = "dataset/orchestrator_outputs"
 TRANSLATED_DIR = "dataset/translated"
 RESULTS_DIR = "results"
 LOGS_DIR = "logs"
 
 import os
-RESULTS_CSV = os.path.join(RESULTS_DIR, "results.csv")
+# Dynamically name the CSVs to prevent write collisions
+RESULTS_CSV = os.path.join(RESULTS_DIR, f"results_{START_IDX}_{END_IDX}.csv")
+RL_DATA_CSV = os.path.join(RESULTS_DIR, f"rl_trajectories_{START_IDX}_{END_IDX}.csv")
+
+
+
 
 import json
 from typing import Dict, Any, List
@@ -49,6 +55,7 @@ from solver import solve_three_way_entailment
 import csv
 import sys
 from datetime import datetime
+from config import *
 
 # Load the tiny, lightning-fast embedding model (it will download once and run locally)
 print("Loading embedding model...")
@@ -174,15 +181,15 @@ Strictly return JSON:
 # DATA LOADER
 # =========================
 
-def load_examples(path: str, limit: int) -> List[Dict[str, Any]]:
+def load_examples(path: str, start_idx: int, end_idx: int) -> List[Dict[str, Any]]:
     examples = []
-
     with open(path, "r") as f:
         for i, line in enumerate(f):
-            if i >= limit:
+            if i < start_idx:
+                continue
+            if i >= end_idx:
                 break
             examples.append(json.loads(line))
-
     return examples
 
 
@@ -297,15 +304,34 @@ def run():
     print(log_path)
     
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    examples = load_examples(INPUT_FILE, NUM_EXAMPLES)
+    examples = load_examples(INPUT_FILE, START_IDX, END_IDX)
+    total_in_batch = len(examples)
 
     if not os.path.exists(RESULTS_CSV):
         with open(RESULTS_CSV,"w",newline="") as f:
             writer = csv.writer(f)
             writer.writerow(["example_id", "matched", "true", "predicted", "branch_index", "solver_status", "z3_result", "branch_score", "branch_depth", "num_premises", "query_fol", "translation_cached", "orchestrator_cached"])
+
+    if not os.path.exists(RL_DATA_CSV):
+        with open(RL_DATA_CSV, "w", newline="", buffering=1) as f:
+            writer = csv.writer(f)
+            writer.writerow([
+              "example_id", "query", "thought", "num_facts", "step_index", "accepted", "reason", "branch_depth",
+              "node_depth", "confidence", "relevance", "progress",
+              "logic_score", "trust_decay", "beam_size", "beam_mode",
+              "beam_capacity", "final_step_score", "branch_total_score", "candidate_support", "is_completed_branch",
+              "thought_length", "query_similarity", "num_used_nodes", "graph_node_count", "graph_edge_count",
+              "current_streak", "is_got_merge", "adaptive_got_enabled", "got_trigger_threshold", "branch_overlap_limit",
+              "min_branch_score", "premise_grounding_threshold", "max_query_similarity", "num_goal_targets",
+              "num_previous_embeddings", "avg_branch_score",
+              "max_branch_score", "min_branch_score_runtime", "predicted", "gold", "matched", "reward", "translation_failed", "solver_status", "reward_source"
+            ])
+
+
+        
     for idx, ex in enumerate(examples):
         sys.__stdout__.write(
-            f"\rProcessed {idx+1}/{NUM_EXAMPLES}"
+            f"\rProcessed {idx+1}/{total_in_batch} (Global Index: {START_IDX + idx})"
         )
         
         sys.__stdout__.flush()
@@ -406,6 +432,11 @@ def run():
 
         log_section("TRANSLATOR + SOLVER","=")
 
+        best_reward = -999
+        best_predicted = "Unknown"
+        best_gold = ex["target"]["label"]
+        best_matched = False
+
         for i, branch in enumerate(top_branches):
 
             print(f"\n🏆 Branch {i+1}")
@@ -485,18 +516,30 @@ def run():
             print("\n🎯 QUERY:")
             print(query_fol)
 
-            try:
+            # ============================================================
+            # NEW: SAFELY CATCH UNPARSEABLE QUERIES
+            # ============================================================
+            if "UNPARSEABLE" in query_fol:
+                print("\n⚠️ Query is UNPARSEABLE. Defaulting to Unknown.")
+                solver_result = {
+                    "status": "Unknown", 
+                    "query_test": "N/A", 
+                    "negation_test": "N/A",
+                    "z3_result": UNPARSEABLE_QUERY_TOKEN
+                }
+            else:
+                try:
 
-                solver_result = solve_three_way_entailment(
-                    premises=premises,
-                    query=query_fol
-                )
+                    solver_result = solve_three_way_entailment(
+                        premises=premises,
+                        query=query_fol
+                    )
 
-            except Exception as e:
+                except Exception as e:
 
-                print("\n❌ Solver failed:")
-                print(str(e))
-                continue
+                    print("\n❌ Solver failed:")
+                    print(str(e))
+                    continue
 
             print("\n🧠 Solver Result:")
             print(solver_result)
@@ -516,10 +559,120 @@ def run():
 
             matched = predicted == gold
 
+            if predicted in ["QUERY_PARSE_ERROR", "UNPARSEABLE"]:
+                reward_source = "TRANSLATION_FAILURE"
+            elif predicted == "Unknown":
+                reward_source = "UNKNOWN"
+            elif matched:
+                reward_source = "SYMBOLIC_SUCCESS"
+            else:
+                reward_source = "SYMBOLIC_FAILURE"
+
+            # ==========================================
+            # RL REWARD ASSIGNMENT & LOGGING
+            # ==========================================
+            if matched:
+                reward = 1.0  # Positive reward for correct prediction
+
+            elif predicted == "Unknown":
+                reward = -0.25  # Mild penalty for uncertainty, less than outright wrong
+
+            elif predicted in ["QUERY_PARSE_ERROR", "UNPARSEABLE"]:
+                reward = -0.40  # Stronger penalty for translation failures that prevent any symbolic reasoning
+
+            else:
+                reward = -0.75  # Strong penalty for incorrect prediction, as it indicates a failure in reasoning despite successful translation
+
+
+
+            if reward > best_reward:
+                best_reward = reward
+                best_predicted = predicted
+                best_matched = matched
+
             with open(RESULTS_CSV, "a", newline="", buffering=1) as f:
                 writer = csv.writer(f)
                 writer.writerow([
-                    example_id, matched, gold, predicted, i + 1,                      solver_result.get("status"), solver_result.get("z3_result"), round(branch["score"], 4), len(branch["history"]), len(premises), query_fol])
+                    example_id, matched, gold, predicted, i + 1, 
+                    solver_result.get("status"), solver_result.get("z3_result"),
+                    round(branch["score"], 4), len(branch["history"]), 
+                    len(premises), query_fol
+                ])
+                f.flush()
+                os.fsync(f.fileno())
+        
+        # Get the samples we buffered in the Orchestrator
+        traj_samples = result.get("trajectory_samples", [])
+        
+        if traj_samples:
+            with open(RL_DATA_CSV, "a", newline="", buffering=1) as f:
+                writer = csv.writer(f)
+                for sample in traj_samples:
+                    # If a thought was rejected, it gets a negative penalty regardless of final Z3 outcome
+                    if sample["accepted"]:
+                        step_reward = best_reward
+                    else:
+                        if sample["reason"] == "REPETITION":
+                            step_reward = -0.10
+                        elif sample["reason"] == "LOW_SCORE":
+                            step_reward = -0.20
+                        elif sample["reason"] == "ECHO_PENALTY":
+                            step_reward = -0.30
+                        else:
+                            step_reward = -0.15
+                    
+                    writer.writerow([
+                        example_id,
+                        sample["query"],
+                        sample["thought"],
+                        ex["task"].get("num_facts", 0),
+                        sample["step_index"],
+                        sample["accepted"],
+                        sample["reason"],
+                        sample["branch_depth"],
+                        sample["node_depth"],
+                        round(sample["confidence"], 4),
+                        round(sample["relevance"], 4),
+                        round(sample["progress"], 4),
+                        round(sample["logic_score"], 4),
+                        round(sample["trust_decay"], 4),
+                        sample["beam_size"],
+                        sample["beam_mode"],
+                        sample["beam_capacity"],
+                        round(sample["final_step_score"], 4),
+                        round(sample["branch_total_score"], 4),
+                        sample["candidate_support"],
+                        sample["is_completed_branch"],
+                        sample["thought_length"],
+                        round(sample["query_similarity"], 4),
+                        sample["num_used_nodes"],
+                        sample["graph_node_count"],
+                        sample["graph_edge_count"],
+                        sample["current_streak"],
+                        sample["is_got_merge"],
+                        sample["adaptive_got_enabled"],
+                        sample["got_trigger_threshold"],
+                        sample["branch_overlap_limit"],
+                        sample["min_branch_score"],
+                        sample["premise_grounding_threshold"],
+                        sample["max_query_similarity"],
+                        sample["num_goal_targets"],
+                        sample["num_previous_embeddings"],
+                        round(sample["avg_branch_score"], 4),
+                        round(sample["max_branch_score"], 4),
+                        round(sample["min_branch_score_runtime"], 4),
+                        best_predicted,
+                        best_gold,
+                        best_matched,
+                        step_reward,
+                        int(best_predicted in ["QUERY_PARSE_ERROR", "UNPARSEABLE"]),
+                        solver_result.get("z3_result", "UNKNOWN"),
+                        reward_source,
+                    ])
+
+                    f.flush()
+                    os.fsync(f.fileno())
+
 
 
 # =========================

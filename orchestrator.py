@@ -43,6 +43,9 @@ class Orchestrator:
 
         self.query = self.gs.get_query_text()
 
+        # NEW: Trajectory Buffer
+        self.trajectory_samples = []
+
         # NEW: Save a strict list of ONLY the original premise embeddings for grounding
         self.premise_embeddings = [self.embed(node["text"]) for nid, node in self.gs.nodes.items() if node.get("role") == "premise"]
 
@@ -92,10 +95,57 @@ class Orchestrator:
 
         self.high_progress_streak = 0
 
+
+    def _build_trajectory_sample(self, branch, thought, score, confidence, relevance, progress, logic_score, trust_decay, accepted, reason="ACCEPTED", is_got_merge=False, node_depth=0,avg_branch_score=0.0, max_branch_score=0.0, min_branch_score_runtime=0.0,):
+        return {
+            "step_index": self.step_count,
+            "query": self.query,
+            "thought": thought,
+            "accepted": int(accepted),
+            "reason": reason,
+            "branch_depth": len(branch["history"]),
+            "node_depth": node_depth,
+            "confidence": float(confidence),
+            "relevance": float(relevance),
+            "progress": float(progress),
+            "logic_score": float(logic_score),
+            "trust_decay": float(trust_decay),
+            "beam_size": len(self.branches),
+            "final_step_score": float(score),
+            "branch_total_score": float(branch.get("score", 0.0)),
+            "candidate_support": int(branch.get("completed", False)),
+            "is_completed_branch": int(branch.get("completed", False)),
+            "thought_length": len(str(thought).split()),
+            "query_similarity": float(cosine(self.embed(thought), self.query_emb)),
+            "num_used_nodes": len(branch.get("history", [])),
+            "graph_node_count": len(self.gs.nodes),
+            "graph_edge_count": len(self.gs.edges),
+            "current_streak": branch.get("streak", 0),
+            "is_got_merge": int(is_got_merge),
+            # =========================
+            # Ablation / Policy Analysis
+            # =========================
+            "beam_mode": "CoT" if self.beam_size == 1 else "ToT",
+            "beam_capacity": self.max_beam,
+            "adaptive_got_enabled": int(self.enable_adaptive_got),
+            "got_trigger_threshold": self.got_similarity_threshold,
+            "branch_overlap_limit": MAX_BRANCH_OVERLAP,
+            "min_branch_score": MIN_BRANCH_SCORE,
+            "premise_grounding_threshold": MIN_PREMISE_GROUNDING,
+            "max_query_similarity": MAX_QUERY_SIMILARITY,
+            # =========================
+            # Search-State Features
+            # =========================
+            "num_goal_targets": len(self.goal_targets),
+            "num_previous_embeddings": len(self.previous_embeddings),
+            "avg_branch_score": float(avg_branch_score),
+            "max_branch_score": float(max_branch_score),
+            "min_branch_score_runtime": float(min_branch_score_runtime)
+        }
+    
     # =========================
     # Utility
     # =========================
-
     def _normalize(self, text: str) -> str:
         text = text.lower()
         text = re.sub(r"[^a-z0-9\s]", "", text)
@@ -513,7 +563,9 @@ Return JSON:
         all_progress = []
 
         for branch in self.branches:
-
+            avg_branch_score = 0.0
+            max_branch_score = 0.0
+            min_branch_score_runtime = 0.0
             if branch.get("completed", False):
                 new_branches.append(branch)
                 continue
@@ -543,7 +595,6 @@ Return JSON:
 
             emb = self.embed(thought)
 
-            # [Keep your Echo Penalty here...]
             # =========================
             # ECHO PENALTY: Prevent Query Copying
             # =========================
@@ -572,6 +623,17 @@ Return JSON:
                     accepted=False,
                     reason="ECHO_PENALTY"
                 )
+
+                if ENABLE_TRAJECTORY_LOGGING and SAVE_REJECTED_TRAJECTORIES:
+                    self.trajectory_samples.append(
+                        self._build_trajectory_sample(
+                            branch, thought, 0.0, confidence,
+                            0.0, 0.0, 0.0,
+                            trust_decay, False,
+                            "ECHO_PENALTY",
+                            False, node_depth
+                        )
+                    )
                 continue
 
             # =========================
@@ -593,6 +655,17 @@ Return JSON:
                     "final_score": 0.0,
                     "reason": f"UNGROUNDED_HALLUCINATION (Support: {round(premise_support, 2)})"
                 })
+
+                if ENABLE_TRAJECTORY_LOGGING and SAVE_REJECTED_TRAJECTORIES:
+                    self.trajectory_samples.append(
+                        self._build_trajectory_sample(
+                            branch, thought, 0.0, confidence,
+                            0.0, 0.0, 0.0,
+                            trust_decay, False,
+                            "UNGROUNDED_HALLUCINATION",
+                            False, node_depth
+                        )
+                    )
                 continue
 
             prev_emb = None
@@ -644,7 +717,16 @@ Return JSON:
                     accepted=False,
                     reason="REPETITION"
                 )
-            
+
+                if ENABLE_TRAJECTORY_LOGGING and SAVE_REJECTED_TRAJECTORIES:
+                    self.trajectory_samples.append(
+                        self._build_trajectory_sample(
+                            branch, thought, 0.0, confidence, 
+                            relevance, progress, logic_score, 
+                            trust_decay, False, "REPETITION",
+                            False, node_depth
+                        )
+                    )
                 continue
 
             if score < MIN_BRANCH_SCORE:
@@ -669,6 +751,16 @@ Return JSON:
                     accepted=False,
                     reason="LOW_SCORE"
                 )
+
+                if ENABLE_TRAJECTORY_LOGGING and SAVE_REJECTED_TRAJECTORIES:
+                    self.trajectory_samples.append(
+                        self._build_trajectory_sample(
+                            branch, thought, score, confidence,
+                            relevance, progress, logic_score,
+                            trust_decay, False, "LOW_SCORE",
+                            False, node_depth
+                        )
+                    )
                 continue
 
             # add node
@@ -689,8 +781,9 @@ Return JSON:
             if old_traj is None:
                 new_traj = emb
             else:
+                alpha = 0.7
                 new_traj = [
-                    (a + b) / 2
+                    alpha * a + (1 - alpha) * b
                     for a, b in zip(old_traj, emb)
                 ]
             
@@ -702,6 +795,22 @@ Return JSON:
                 "trajectory_embedding": new_traj
             }
 
+            runtime_branches = new_branches
+
+            avg_branch_score = sum(
+                b["score"] for b in runtime_branches
+            ) / max(len(runtime_branches), 1)
+
+            max_branch_score = max(
+                [b["score"] for b in runtime_branches],
+                default=0.0
+            )
+
+            min_branch_score_runtime = min(
+                [b["score"] for b in runtime_branches],
+                default=0.0
+            )
+
             # =========================
             # candidate proof BEFORE repetition
             # =========================
@@ -711,6 +820,15 @@ Return JSON:
                 new_branch["completed"] = True # NEW: Lock this branch from future steps!
                 print("\n🎯 Strong Support Trajectory Branch")
                 print(thought)
+
+            if ENABLE_TRAJECTORY_LOGGING:
+                  self.trajectory_samples.append(
+                      self._build_trajectory_sample(
+                          new_branch, thought, score, confidence, relevance,
+                          progress, logic_score, trust_decay, True, "ACCEPTED",
+                          False,node_depth, avg_branch_score, max_branch_score, min_branch_score_runtime
+                      )
+                  )
             self._log_step_event(
                 branch=new_branch,
                 thought=thought,
@@ -736,6 +854,8 @@ Return JSON:
             new_branches.append(new_branch)
 
             self.previous_embeddings.append(emb)
+            if len(self.previous_embeddings) > 300:
+                self.previous_embeddings.pop(0)
 
         if not new_branches:
             return "DEAD", None
@@ -855,7 +975,8 @@ Return JSON:
                 "num_nodes": len(self.gs.nodes),
                 "num_edges": len(self.gs.edges),
                 "num_branches": len(self.branches)
-            }
+            },
+            "trajectory_samples": self.trajectory_samples,
         }
 
     def got_merge(self):
@@ -948,6 +1069,8 @@ Return JSON:
                 emb = self.embed(thought)
     
                 self.previous_embeddings.append(emb)
+                if len(self.previous_embeddings) > 300:
+                    self.previous_embeddings.pop(0)
     
                 # score
                 relevance = max(
@@ -977,6 +1100,8 @@ Return JSON:
                 # =========================
     
                 node_id = self.gs.add_derived_node(thought)
+                self.node_embeddings[node_id] = emb
+                self.node_depths[node_id] = 0 
     
                 self.gs.add_edge(n1, node_id, "got_merge")
                 self.gs.add_edge(n2, node_id, "got_merge")
@@ -986,19 +1111,25 @@ Return JSON:
                 traj2 = b2["trajectory_embedding"]
     
                 if traj1 is not None and traj2 is not None:
-    
-                    merged_traj = [
+                    merged_parent = [
                         (a + b) / 2
                         for a, b in zip(traj1, traj2)
                     ]
-    
+
+                    alpha = 0.7
+
+                    merged_traj = [
+                        alpha * a + (1 - alpha) * b
+                        for a, b in zip(merged_parent, emb)
+                    ]
+
                 else:
                     merged_traj = emb
     
                 # add merged branch
                 self.branches.append({
                     "last_node": node_id,
-                    "score": (b1["score"] + b2["score"] + score) / 3,
+                    "score": max(b1["score"], b2["score"]) + score,
                     "history": b1["history"] + b2["history"] + [node_id],
                     "streak": 0,
                     "trajectory_embedding": merged_traj
@@ -1016,6 +1147,13 @@ Return JSON:
                     },
                     "final_score": score
                 })
+
+                if ENABLE_TRAJECTORY_LOGGING:
+                      self.trajectory_samples.append(
+                          self._build_trajectory_sample(
+                              self.branches[-1], thought, score, confidence, relevance, 0.0,
+                              logic_score, 1.0, True, "GOT_MERGE", True, 0 )
+                      )
     
                 merged_count += 1
 

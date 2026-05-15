@@ -179,3 +179,9 @@ ENABLE_PREMISES_IN_GLOSSARY_BUILD = True  # Includes original premises while bui
 VERBOSE_TRANSLATOR = True  # Enables detailed translator pipeline logging
 VERBOSE_GLOSSARY = True  # Enables glossary visualization in logs
 VERBOSE_TRANSLATIONS = True  # Enables per-node FOL translation logging
+
+# ============================================================
+# TRAJECTORY LEARNING CONFIG (PC-GoT)
+# ============================================================
+ENABLE_TRAJECTORY_LOGGING = True  # Enables collection of reasoning experience
+SAVE_REJECTED_TRAJECTORIES = True # Log bad branches to learn negative signals
