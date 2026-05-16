@@ -146,8 +146,8 @@ DEFAULT_CONFIDENCE = 0.5  # Fallback confidence assigned when model omits confid
 # LLM Sampling
 # ----------------------------
 
-TRANSLATOR_LLM_TEMPERATURE = 0.1  # Low temperature to reduce symbolic randomness during translation
-TRANSLATOR_TOP_P = 0.3  # Restricts token sampling space for deterministic ontology preservation
+TRANSLATOR_LLM_TEMPERATURE = 0.2  # Low temperature to reduce symbolic randomness during translation
+TRANSLATOR_TOP_P = 0.75  # Restricts token sampling space for deterministic ontology preservation
 
 # ----------------------------
 # Ontology / Symbolic Discipline
