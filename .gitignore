@@ -58,3 +58,6 @@ results/
 
 # Git metadata inside data folder
 dataset/**/.git/
+
+train/outputs/
+train/*.csv
