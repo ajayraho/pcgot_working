@@ -36,7 +36,8 @@ CRITICAL RULES:
 3. IDENTITY: If a sentence states two distinct entities are the exact same thing, you MUST use the equals sign (e.g., EmmetBuilding = BlakeMcFallBuilding).
 4. ARITY CONSISTENCY: A predicate MUST always take the exact same number of arguments across all translations. Do NOT mix Predicate(x) and Predicate(x, y). Keep argument counts strictly uniform.
 5. NO PARAPHRASING: Preserve the exact structural meaning.
-6. If a sentence is too complex to translate directly, return "UNPARSEABLE". Never invent logic to make it fit.
+6. Only return "UNPARSEABLE" if the sentence is completely impossible to formalize.
+7. Prefer approximate but structurally faithful FOL over returning "UNPARSEABLE".
 """
 
 SYSTEM_PROMPT_GLOSSARY = """You are a STRICT symbolic glossary generator.
@@ -273,6 +274,7 @@ Rules:
 - Output ONE logical formula only
 - Keep predicates solver-friendly
 - Use standard FOL notation
+- If full formalization is difficult, produce the closest structurally consistent symbolic approximation.
 
 Return ONLY valid JSON:
 
@@ -361,7 +363,8 @@ Rules:
 - ARITY CONSISTENCY: You must use the exact same number of arguments every time you use a specific predicate.
 - NO INFERENCE: Do not add logic that is not explicitly stated in the text.
 - IDENTITY: If the sentence declares two things are the same, use '=' (e.g., x = y).
-- If the sentence cannot be translated cleanly, output "UNPARSEABLE".
+- Use "UNPARSEABLE" only if translation is impossible.
+- Prefer structurally faithful approximation over "UNPARSEABLE".
 - Output ONLY valid JSON.
 
 Return ONLY valid JSON:
