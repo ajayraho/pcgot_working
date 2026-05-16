@@ -15,7 +15,8 @@ from pyparsing import (
     Literal,
     ParseException,
     OneOrMore,
-    pyparsing_common
+    pyparsing_common,
+    Optional,
 )
 from pyparsing.results import ParseResults
 
@@ -55,16 +56,19 @@ ParserElement.enablePackrat()
 
 identifier = Word(alphas, alphanums + "_-")
 
-number = pyparsing_common.integer
+number = pyparsing_common.number
 
-term = (
-    identifier
-    | number
-)
-
+term = Forward()
 expr = Forward()
 
 LPAR, RPAR, COMMA = map(Suppress, "(),")
+
+function_term = (
+    identifier("fname")
+    + LPAR
+    + Group(Optional(delimitedList(term)))("fargs")
+    + RPAR
+)
 
 
 # =========================
@@ -99,6 +103,22 @@ def get_predicate(name, arity):
         )
 
     return PREDICATES[key]
+
+FUNCTIONS = {}
+
+def get_function(name, arity):
+
+    key = (name, arity)
+
+    if key not in FUNCTIONS:
+
+        FUNCTIONS[key] = Function(
+            name,
+            *([LOGIC_DOMAIN_SORT] * arity),
+            LOGIC_DOMAIN_SORT
+        )
+
+    return FUNCTIONS[key]
 
 
 # =========================
@@ -141,18 +161,66 @@ def parse_atom(tokens):
 
 arg_list = delimitedList(term)
 
-predicate = (
-    identifier("name")
-    + LPAR
-    + Group(arg_list)("args")
-    + RPAR
+term <<= (
+    function_term
+    | identifier
+    | number
 )
 
-predicate.setParseAction(
-    lambda t: parse_atom(
-        [t["name"]] + list(t["args"])
-    )
+predicate = (
+    (identifier("name")
+    + LPAR
+    + Group(arg_list)("args")
+    + RPAR)
+    | identifier("zero_name")
 )
+
+def parse_function(tokens):
+
+    name = tokens["fname"]
+
+    args = []
+
+    for arg in tokens["fargs"]:
+
+        arg = unwrap(arg)
+
+        if isinstance(arg, (str, int, float)):
+
+            arg = str(arg)
+
+            if arg in VARIABLES:
+                arg = get_variable(arg)
+            else:
+                arg = get_constant(arg)
+
+        args.append(arg)
+
+    fn = get_function(
+        name,
+        len(args)
+    )
+
+    return fn(*args)
+
+function_term.setParseAction(parse_function)
+
+def parse_predicate(tokens):
+
+    if "zero_name" in tokens:
+
+        pred = get_predicate(
+            tokens["zero_name"],
+            0
+        )
+
+        return pred()
+
+    return parse_atom(
+        [tokens["name"]] + list(tokens["args"])
+    )
+
+predicate.setParseAction(parse_predicate)
 
 # =========================
 # QUANTIFIER PARSING
@@ -216,15 +284,25 @@ quantifier_expr.setParseAction(parse_quantifier)
 
 equals_expr = (
     term("lhs")
-    + Suppress("=")
+    + (
+        Literal("=")
+        | Literal("≠")
+        | Literal("!=")
+        | Literal(">")
+        | Literal("<")
+        | Literal(">=")
+        | Literal("<=")
+    )("op")
     + term("rhs")
 )
 
 base_expr = (
     quantifier_expr
-    | predicate
-    | (LPAR + expr + RPAR)
     | equals_expr
+    | predicate
+    | Group(LPAR + expr + RPAR).setParseAction(
+        lambda t: unwrap(t[0])
+    )
 )
 
 # =========================
@@ -332,10 +410,34 @@ expr <<= infixNotation(
 
 def parse_equals(tokens):
 
-    lhs = get_constant(tokens["lhs"])
-    rhs = get_constant(tokens["rhs"])
+    lhs = unwrap(tokens["lhs"])
+    rhs = unwrap(tokens["rhs"])
 
-    return BoolVal(True) if lhs.eq(rhs) else lhs == rhs
+    if isinstance(lhs, str):
+        lhs = get_constant(lhs)
+
+    if isinstance(rhs, str):
+        rhs = get_constant(rhs)
+
+    op = tokens["op"]
+
+    if op == "=":
+        return lhs == rhs
+
+    if op in ["≠", "!="]:
+        return lhs != rhs
+
+    if op == ">":
+        return get_predicate("GreaterThan", 2)(lhs, rhs)
+
+    if op == "<":
+        return get_predicate("LessThan", 2)(lhs, rhs)
+
+    if op == ">=":
+        return get_predicate("GreaterEqual", 2)(lhs, rhs)
+
+    if op == "<=":
+        return get_predicate("LessEqual", 2)(lhs, rhs)
 
 
 equals_expr.setParseAction(parse_equals)
@@ -379,6 +481,10 @@ def normalize_predicate_arguments(fol_string):
 def parse_fol(fol_string):
 
     fol_string = fol_string.strip()
+    fol_string = fol_string.replace("[", "(")
+    fol_string = fol_string.replace("]", ")")
+    fol_string = fol_string.replace("\u200b", "")
+
     # ============================================================
     # 0. CANONICALIZE EQUALITY (Fixing the SameAs disease)
     # ============================================================
@@ -393,6 +499,18 @@ def parse_fol(fol_string):
     fol_string = fol_string.replace(" v ", " ∨ ") # Spaces ensure we don't replace 'v' inside words
     fol_string = fol_string.replace(" V ", " ∨ ")
     fol_string = fol_string.replace("~", "¬")     # Proactive fix for NOT
+
+    fol_string = fol_string.replace("&", "∧")
+    fol_string = re.sub(r'\bor\b', '∨', fol_string)
+    fol_string = re.sub(r'\band\b', '∧', fol_string)
+    fol_string = re.sub(r'\bnot\b', '¬', fol_string)
+    fol_string = re.sub(r'\bimplies\b', '→', fol_string)
+
+    fol_string = re.sub(
+        r'\b([0-9]+[A-Za-z_][A-Za-z0-9_]*)\b',
+        r'NUM_\1',
+        fol_string
+    )
 
     # ============================================================
     # 2. CATCH CASE-INSENSITIVE BOOLEANS
