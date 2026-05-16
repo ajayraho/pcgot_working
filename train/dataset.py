@@ -1,0 +1,107 @@
+
+import glob
+import pandas as pd
+
+from train_config import *
+
+FEATURE_COLUMNS = [
+    "confidence",
+    "relevance",
+    "progress",
+    "logic_score",
+    "trust_decay",
+
+    "branch_depth",
+    "beam_size",
+    "current_streak",
+
+    "graph_node_count",
+    "graph_edge_count",
+    "num_used_nodes",
+    "is_got_merge",
+
+    "thought_length",
+    "num_facts",
+
+    "avg_branch_score",
+    "max_branch_score",
+    "min_branch_score_runtime"
+]
+
+def load_rl_dataset():
+
+    files = glob.glob(RL_CSV_GLOB)
+
+    if len(files) == 0:
+        raise ValueError("No RL trajectory CSVs found.")
+
+    dfs = []
+
+    for fp in files:
+        print(f"Loading: {fp}")
+        dfs.append(pd.read_csv(fp))
+
+    df = pd.concat(dfs, ignore_index=True)
+
+    print(f"Total rows before filtering: {len(df)}")
+
+    if USE_ACCEPTED_ONLY:
+        df = df[df["accepted"] == 1]
+
+    if IGNORE_TRANSLATION_FAILURES:
+        df = df[df["translation_failed"] == 0]
+
+    print(f"Rows after filtering: {len(df)}")
+
+    return df
+
+def compute_discounted_returns(df):
+
+    df = df.sort_values(
+        by=["example_id", "step_index"]
+    ).copy()
+
+    df["target_value"] = 0.0
+
+    for example_id in df["example_id"].unique():
+
+        sub = df[df["example_id"] == example_id]
+
+        rewards = sub["reward"].tolist()
+
+        returns = [0.0] * len(rewards)
+
+        running_return = 0.0
+
+        for i in reversed(range(len(rewards))):
+
+            running_return = rewards[i] + (
+                DISCOUNT_GAMMA * running_return
+            )
+
+            returns[i] = running_return
+
+        if ENABLE_BRANCH_SURVIVAL_BONUS:
+
+            max_depth = max(
+                sub["branch_depth"].max(),
+                1
+            )
+
+            normalized_depths = (
+                sub["branch_depth"] / max_depth
+            )
+
+            returns = [
+                r + (
+                    BRANCH_SURVIVAL_WEIGHT * d
+                )
+                for r, d in zip(
+                    returns,
+                    normalized_depths
+                )
+            ]
+
+        df.loc[sub.index, "target_value"] = returns
+
+    return df
