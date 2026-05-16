@@ -185,3 +185,19 @@ VERBOSE_TRANSLATIONS = True  # Enables per-node FOL translation logging
 # ============================================================
 ENABLE_TRAJECTORY_LOGGING = True  # Enables collection of reasoning experience
 SAVE_REJECTED_TRAJECTORIES = True # Log bad branches to learn negative signals
+
+
+# ============================================================
+# RL POLICY INTEGRATION
+# ============================================================
+
+ENABLE_RL_POLICY = False  # Master switch for enabling RL policy guidance during reasoning
+
+RL_POLICY_WEIGHT = 0.65
+HEURISTIC_WEIGHT = 0.35
+
+RL_ACCEPT_THRESHOLD = 0.15
+
+ENABLE_HYBRID_SCORING = True
+
+RL_DEBUG_LOGS = True

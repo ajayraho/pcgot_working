@@ -3,6 +3,7 @@ import re
 import math
 import copy
 from config import *
+from run_rl.policy_model import PolicyModel
 
 # =========================
 # Helpers (plug your embed fn here)
@@ -94,6 +95,12 @@ class Orchestrator:
         self.nli = nli_fn
 
         self.high_progress_streak = 0
+
+
+        if ENABLE_RL_POLICY:
+            self.policy_model = PolicyModel()
+        else:
+            self.policy_model = None
 
 
     def _build_trajectory_sample(self, branch, thought, score, confidence, relevance, progress, logic_score, trust_decay, accepted, reason="ACCEPTED", is_got_merge=False, node_depth=0,avg_branch_score=0.0, max_branch_score=0.0, min_branch_score_runtime=0.0,):
@@ -681,14 +688,66 @@ Return JSON:
             logic_score = logic["score"]
 
             # Apply trust decay ONLY to the LLM's confidence, not the hard metrics
-            score = (
+            # score = (
+            #     CONFIDENCE_WEIGHT * (confidence * trust_decay)
+            #     + RELEVANCE_WEIGHT * relevance
+            #     + PROGRESS_WEIGHT * max(progress, 0)
+            #     + LOGIC_WEIGHT * logic_score
+            # )
+            # ABOVE COMMENTED TO HOUSE RL-INFERENCE CHANGES
+            heuristic_score = (
                 CONFIDENCE_WEIGHT * (confidence * trust_decay)
                 + RELEVANCE_WEIGHT * relevance
                 + PROGRESS_WEIGHT * max(progress, 0)
                 + LOGIC_WEIGHT * logic_score
             )
+
+            policy_score = 0.0
+
+            if ENABLE_RL_POLICY:
+
+                rl_state = {
+                    "confidence": float(confidence),
+                    "relevance": float(relevance),
+                    "progress": float(progress),
+                    "logic_score": float(logic_score),
+                    "trust_decay": float(trust_decay),
+                    "branch_depth": len(branch["history"]),
+                    "beam_size": len(self.branches),
+                    "current_streak": branch.get("streak", 0),
+                    "graph_node_count": len(self.gs.nodes),
+                    "graph_edge_count": len(self.gs.edges),
+                    "num_used_nodes": len(used_nodes),
+                    "thought_length": len(thought.split()),
+                    "num_facts": len(self.gs.get_premises()),
+                    "is_got_merge": False
+                }
+
+                policy_score = self.policy_model.predict_value(
+                    rl_state
+                )
+
+            if ENABLE_RL_POLICY and ENABLE_HYBRID_SCORING:
+
+                score = (
+                    RL_POLICY_WEIGHT * policy_score
+                    + HEURISTIC_WEIGHT * heuristic_score
+                )
+
+            elif ENABLE_RL_POLICY:
+
+                score = policy_score
+
+            else:
+
+                score = heuristic_score
             print(f"   ⚙️ [Branch Eval] {thought}")
             print(f"      Score: {round(score, 3)} | Trust: {round(trust_decay, 2)} | Logic: {round(logic_score, 2)}")
+
+            # RL LOGS
+            if ENABLE_RL_POLICY and RL_DEBUG_LOGS:
+                print(f"      Heuristic : {round(heuristic_score, 3)}")
+                print(f"      Policy    : {round(policy_score, 3)}")
             # =========================
             # repetition AFTER proof check
             # =========================
@@ -1082,12 +1141,60 @@ Return JSON:
 
                 logic_score = logic["score"]
                 
-                score = (
+                # score = (
+                #     GOT_CONFIDENCE_WEIGHT * confidence
+                #     + GOT_RELEVANCE_WEIGHT * relevance
+                #     + GOT_LOGIC_WEIGHT * logic_score
+                # )
+                # ABOVE COMMENTED TO HOUSE RL-INFERENCE CHANGES
+                heuristic_score = (
                     GOT_CONFIDENCE_WEIGHT * confidence
                     + GOT_RELEVANCE_WEIGHT * relevance
                     + GOT_LOGIC_WEIGHT * logic_score
                 )
 
+                policy_score = 0.0
+
+                if ENABLE_RL_POLICY:
+
+                    rl_state = {
+                        "confidence": float(confidence),
+                        "relevance": float(relevance),
+                        "progress": 0.0,
+                        "logic_score": float(logic_score),
+                        "trust_decay": 1.0,
+                        "branch_depth": max(
+                            len(b1["history"]),
+                            len(b2["history"])
+                        ),
+                        "beam_size": len(self.branches),
+                        "current_streak": 0,
+                        "graph_node_count": len(self.gs.nodes),
+                        "graph_edge_count": len(self.gs.edges),
+                        "num_used_nodes": 2,
+                        "thought_length": len(thought.split()),
+                        "num_facts": len(self.gs.get_premises()),
+                        "is_got_merge": True
+                    }
+
+                    policy_score = self.policy_model.predict_value(
+                        rl_state
+                    )
+
+                if ENABLE_RL_POLICY and ENABLE_HYBRID_SCORING:
+
+                    score = (
+                        RL_POLICY_WEIGHT * policy_score
+                        + HEURISTIC_WEIGHT * heuristic_score
+                    )
+
+                elif ENABLE_RL_POLICY:
+
+                    score = policy_score
+
+                else:
+
+                    score = heuristic_score
                 print("\n🔀 GoT RESPONSE:")
                 print(thought)
                 print("Score:", round(score, 3))
