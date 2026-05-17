@@ -713,7 +713,7 @@ Return JSON:
                     "logic_score": float(logic_score),
                     "trust_decay": float(trust_decay),
                     "branch_depth": len(branch["history"]),
-                    "beam_size": len(self.branches),
+                    "beam_size": self.beam_size,
                     "current_streak": branch.get("streak", 0),
                     "graph_node_count": len(self.gs.nodes),
                     "graph_edge_count": len(self.gs.edges),
@@ -850,9 +850,10 @@ Return JSON:
                 "last_node": node_id,
                 "score": branch["score"] + score,
                 "history": branch["history"] + [node_id],
-                "streak": 0,
+                "streak": max(0, branch.get("streak", 0) + (1 if progress > 0 else -1)),
                 "trajectory_embedding": new_traj
             }
+            print(f"[DEBUG] progress={progress:.4f} streak={new_branch['streak']}")
 
             runtime_branches = new_branches
 
@@ -952,6 +953,9 @@ Return JSON:
         if len(diverse_branches) < self.beam_size:
             diverse_branches = sorted(new_branches, key=lambda x: x["score"], reverse=True)[:self.beam_size]
 
+
+        print(f"\n[DEBUG] beam_size target = {self.beam_size}")
+        print(f"[DEBUG] surviving branches = {len(diverse_branches)}")
         self.branches = diverse_branches[:self.beam_size]
 
         
