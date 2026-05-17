@@ -37,7 +37,7 @@ CRITICAL RULES:
 4. ARITY CONSISTENCY: A predicate MUST always take the exact same number of arguments across all translations. Do NOT mix Predicate(x) and Predicate(x, y). Keep argument counts strictly uniform.
 5. NO PARAPHRASING: Preserve the exact structural meaning.
 6. Only return "UNPARSEABLE" if the sentence is completely impossible to formalize.
-7. Prefer approximate but structurally faithful FOL over returning "UNPARSEABLE".
+7. Prefer structurally faithful FOL over returning "UNPARSEABLE". Reuse existing predicates whenever semantically possible
 """
 
 SYSTEM_PROMPT_GLOSSARY = """You are a STRICT symbolic glossary generator.
