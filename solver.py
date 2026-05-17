@@ -201,19 +201,17 @@ class FOLSolver:
         # ============================================================
     
         if result_query == unsat:
-    
             final_label = "True"
-    
+            z3_result = "entails"
         elif result_negation == unsat:
-    
             final_label = "False"
-    
+            z3_result = "contradiction"
         else:
-    
             final_label = "Unknown"
-    
+            z3_result = "unknown"
         return {
             "status": final_label,
+            "z3_result": z3_result,
             "query_test": str(result_query),
             "negation_test": str(result_negation),
         }
