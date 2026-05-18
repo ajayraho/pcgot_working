@@ -187,3 +187,11 @@ class GraphState:
             "final_node": final_node_id,
             "message": "Not implemented yet"
         }
+    
+    # ==========================================
+    # Return original premise nodes
+    # Used by RL features
+    # ==========================================
+
+    def get_premises(self):
+        return [nid for nid in self.nodes if str(nid).startswith("p")]
