@@ -102,8 +102,13 @@ class Orchestrator:
         else:
             self.policy_model = None
 
-
-    def _build_trajectory_sample(self, branch, thought, score, confidence, relevance, progress, logic_score, trust_decay, accepted, reason="ACCEPTED", is_got_merge=False, node_depth=0,avg_branch_score=0.0, max_branch_score=0.0, min_branch_score_runtime=0.0,):
+    def _normalize_text(self, text):
+        text = text.lower().strip()
+        text = text.replace(".", "")
+        text = text.replace(",", "")
+        return " ".join(text.split())
+    
+    def _build_trajectory_sample(self, branch, thought, score, confidence, relevance, progress, logic_score, trust_decay, accepted, reason="ACCEPTED", is_got_merge=False, node_depth=0,avg_branch_score=0.0, max_branch_score=0.0, min_branch_score_runtime=0.0,runtime_beam_size=None):
         return {
             "step_index": self.step_count,
             "query": self.query,
@@ -117,7 +122,7 @@ class Orchestrator:
             "progress": float(progress),
             "logic_score": float(logic_score),
             "trust_decay": float(trust_decay),
-            "beam_size": len(self.branches),
+            "beam_size": (runtime_beam_size if runtime_beam_size is not None else len(self.branches)),
             "final_step_score": float(score),
             "branch_total_score": float(branch.get("score", 0.0)),
             "candidate_support": int(branch.get("completed", False)),
@@ -523,39 +528,125 @@ Return ONLY JSON:
         node_texts = [f"{nid}: {self.gs.get_text(nid)}" for nid in node_ids]
     
         return f"""
-Goal:
+Goal to Prove:
 {self.query}
 
-Statements:
+Current Established Statements:
 {chr(10).join(node_texts)}
 
 Task:
-Derive ONE new intermediate fact that acts as a stepping stone toward the Goal.
+You are a strict mathematical theorem prover. 
+1. Analyze the EXACT predicates and entities in the "Goal to Prove".
+2. Identify the specific logical condition or relationship that is currently MISSING from the "Current Established Statements".
+3. Generate EXACTLY {NUM_THOUGHTS_PER_STEP} DISTINCT candidate deductions.
+    The candidates MUST represent competing proof hypotheses toward the Goal.
+    Each candidate should differ in one or more of:
+    - selected premises
+    - intermediate entities
+    - logical direction
+    - supporting evidence
+
+    Avoid:
+    A) Continuing the same chain:
+    BAD:
+    A -> B
+    B -> C
+    C -> D
+    B) Paraphrases:
+    BAD:
+    LG34 cheaper
+    LG34 costs less
+    C) Renaming:
+    BAD:
+    Avocados
+    Avocadoes
+
+  The candidates should explore DIFFERENT proof trajectories rather than sequential steps.
 
 Rules for VALID Logic:
-- You may use Modus Ponens (If A implies B, and A is true, therefore B is true).
-- You may use Modus Tollens (If A implies B, and B is false, therefore A is false).
-- You may use Disjunctive Syllogism (Either A or B is true; A is false; therefore B is true).
+- Modus Ponens (If A implies B, and A is true, therefore B is true).
+- Modus Tollens (If A implies B, and B is false, therefore A is false).
+- Disjunctive Syllogism (Either A or B is true; A is false; therefore B is true).
+- Universal Instantiation (If a rule applies to all X, it applies to a specific X).
 
+Rules for STRICTLY BANNED Logic:
 Rules for STRICTLY BANNED Logic:
 - NEVER invent biconditionals ("iff", "if and only if") unless explicitly stated.
 - NEVER reverse implications (If A implies B, you CANNOT claim B implies A).
 - NEVER invert implications (If A implies B, you CANNOT claim Not A implies Not B).
+    1. NEVER introduce new logical operators, predicates, entities, or relations not grounded in the provided statements.
+    
+    BAD:
+    Invent:
+    PlayerFromCountry(x)
+    
+    GOOD:
+    Reuse:
+    PlaysFor(x, team)
+    
+    2. NEVER invent new implication rules.
+    
+    BAD:
+    If A then B
+    
+    UNLESS such implication already exists in premises.
+    
+    3. NEVER reverse implications.
+    If A implies B:
+    you CANNOT infer B implies A
+    
+    4. NEVER invert implications.
+    If A implies B:
+    you CANNOT infer not A implies not B
+    
+    5. NEVER invent biconditionals.
+    A implies B DOES NOT imply A bi-implies B
+    
+    6. Every deduction MUST remain grounded in at least one provided statement.
+    
+    BAD:
+    new ontology
+    invented abstractions
+    invented universal rules
+    
+    GOOD:
+    direct deduction
+    instantiation
+    attribute inference
+    supported relation inference
+    
 
 Constraints:
-- Must be logically derived from the given statements.
+- STRICT VOCABULARY: You MUST use the exact predicate names, entity names, and argument orders from the Statements. Do NOT invent synonyms (e.g., use "DevelopedBy", do not invent "CreatorOf").
+- Do NOT aimlessly combine facts just because they share a word. The derivation MUST explicitly target the Goal.
 - Use ONLY the provided statements.
 - Prefer combining 1-2 statements.
-- Produce ONE short deduction (under 15 words).
+- Each candidate must be a short deduction (<15 words).
+- Prefer atomic facts over long chains.
+- Avoid multi-hop derivations in one step.
 - Do NOT explain your reasoning.
 - Do NOT use phrases like "Therefore" or "By p1".
 - Do NOT just repeat the Goal.
 
-Return JSON:
+Return EXACTLY this JSON format and nothing else:
 {{
-  "thought": "...",
-  "confidence": 0.0-1.0,
-  "used_nodes": ["p1","p2"]
+  "candidates": [
+    {{
+      "thought": "...",
+      "confidence": 0.0-1.0,
+      "used_nodes": ["p1","p2"]
+    }},
+    {{
+      "thought": "...",
+      "confidence": 0.0-1.0,
+      "used_nodes": ["p2","p4"]
+    }},
+    {{
+      "thought": "...",
+      "confidence": 0.0-1.0,
+      "used_nodes": ["p3"]
+    }}
+  ]
 }}
 """
 
@@ -568,6 +659,8 @@ Return JSON:
         self.step_count += 1
         new_branches = []
         all_progress = []
+
+        runtime_beam_size = len(self.branches)
 
         for branch in self.branches:
             avg_branch_score = 0.0
@@ -582,217 +675,438 @@ Return JSON:
 
             res = self.llm(prompt)
 
-            thought = res.get("thought", res.get("deduction", "")).strip()
-            confidence = res.get("confidence", 0.5)
-            used_nodes = res.get("used_nodes", node_ids[:1])
-
-
-            # =========================
-            # Trust Decay Logic
-            # =========================
-            # Find the max depth of the parents used for this thought
-            parent_depths = [self.node_depths.get(src, 0) for src in used_nodes]
-            node_depth = max(parent_depths) + 1 if parent_depths else 1
-            
-            # Decay trust by 15% for every generation past the first derivation
-            trust_decay = max(
-                MIN_TRUST_DECAY,
-                TRUST_DECAY_BASE ** (node_depth - 1)
-            )
-
-            emb = self.embed(thought)
-
-            # =========================
-            # ECHO PENALTY: Prevent Query Copying
-            # =========================
-            sim_to_full_query = cosine(emb, self.query_emb)
-            if sim_to_full_query > MAX_QUERY_SIMILARITY:
-                self.steps_trace.append({
-                    "step_index": self.step_count,
-                    "strategy": "CoT" if self.beam_size == 1 else "ToT",
-                    "accepted": False,
-                    "proposal": {
-                        "thought": thought,
-                        "confidence": confidence,
-                        "used_nodes": used_nodes
-                    },
-                    "final_score": 0.0,
-                    "reason": "ECHO_PENALTY" # Logs that we killed a parrot
-                })
-
-                self._log_step_event(
-                    branch=branch,
-                    thought=thought,
-                    score=0.0,
-                    confidence=confidence,
-                    progress=0.0,
-                    logic_score=0.0,
-                    accepted=False,
-                    reason="ECHO_PENALTY"
-                )
-
-                if ENABLE_TRAJECTORY_LOGGING and SAVE_REJECTED_TRAJECTORIES:
-                    self.trajectory_samples.append(
-                        self._build_trajectory_sample(
-                            branch, thought, 0.0, confidence,
-                            0.0, 0.0, 0.0,
-                            trust_decay, False,
-                            "ECHO_PENALTY",
-                            False, node_depth
-                        )
-                    )
-                continue
-
-            # =========================
-            # NEW: PREMISE GROUNDING PENALTY
-            # =========================
-            # The thought MUST mathematically resemble at least one original premise
-            premise_support = max(cosine(emb, p_emb) for p_emb in self.premise_embeddings)
-            
-            if premise_support < MIN_PREMISE_GROUNDING:
-                self.steps_trace.append({
-                    "step_index": self.step_count,
-                    "strategy": "CoT" if self.beam_size == 1 else "ToT",
-                    "accepted": False,
-                    "proposal": {
-                        "thought": thought,
-                        "confidence": confidence,
-                        "used_nodes": used_nodes
-                    },
-                    "final_score": 0.0,
-                    "reason": f"UNGROUNDED_HALLUCINATION (Support: {round(premise_support, 2)})"
-                })
-
-                if ENABLE_TRAJECTORY_LOGGING and SAVE_REJECTED_TRAJECTORIES:
-                    self.trajectory_samples.append(
-                        self._build_trajectory_sample(
-                            branch, thought, 0.0, confidence,
-                            0.0, 0.0, 0.0,
-                            trust_decay, False,
-                            "UNGROUNDED_HALLUCINATION",
-                            False, node_depth
-                        )
-                    )
-                continue
-
-            prev_emb = None
-            if branch["last_node"]:
-                prev_emb = self.node_embeddings[branch["last_node"]]
-
-            progress = self._progress(emb, prev_emb)
-            all_progress.append(progress)
-
-            relevance = max(cosine(emb, tgt_emb) for tgt_emb in self.goal_target_embeddings)
-
-            logic = self._logical_relation_score(thought)
-            logic_score = logic["score"]
-
-            # Apply trust decay ONLY to the LLM's confidence, not the hard metrics
-            # score = (
-            #     CONFIDENCE_WEIGHT * (confidence * trust_decay)
-            #     + RELEVANCE_WEIGHT * relevance
-            #     + PROGRESS_WEIGHT * max(progress, 0)
-            #     + LOGIC_WEIGHT * logic_score
-            # )
-            # ABOVE COMMENTED TO HOUSE RL-INFERENCE CHANGES
-            heuristic_score = (
-                CONFIDENCE_WEIGHT * (confidence * trust_decay)
-                + RELEVANCE_WEIGHT * relevance
-                + PROGRESS_WEIGHT * max(progress, 0)
-                + LOGIC_WEIGHT * logic_score
-            )
-
-            policy_score = 0.0
-
-            if ENABLE_RL_POLICY:
-
-                rl_state = {
-                    "confidence": float(confidence),
-                    "relevance": float(relevance),
-                    "progress": float(progress),
-                    "logic_score": float(logic_score),
-                    "trust_decay": float(trust_decay),
-                    "branch_depth": len(branch["history"]),
-                    "beam_size": self.beam_size,
-                    "current_streak": branch.get("streak", 0),
-                    "graph_node_count": len(self.gs.nodes),
-                    "graph_edge_count": len(self.gs.edges),
-                    "num_used_nodes": len(used_nodes),
-                    "thought_length": len(thought.split()),
-                    "num_facts": len(self.gs.get_premises()),
-                    "is_got_merge": False
-                }
-
-                policy_score = self.policy_model.predict_value(
-                    rl_state
-                )
-
-            if ENABLE_RL_POLICY and ENABLE_HYBRID_SCORING:
-
-                score = (
-                    RL_POLICY_WEIGHT * policy_score
-                    + HEURISTIC_WEIGHT * heuristic_score
-                )
-
-            elif ENABLE_RL_POLICY:
-
-                score = policy_score
-
+            if isinstance(res, list):
+                candidates = res
             else:
+                candidates = res.get("candidates", [])
 
-                score = heuristic_score
-            print(f"   ⚙️ [Branch Eval] {thought}")
-            print(f"      Score: {round(score, 3)} | Trust: {round(trust_decay, 2)} | Logic: {round(logic_score, 2)}")
+            if not candidates:
+                continue
 
-            # RL LOGS
-            if ENABLE_RL_POLICY and RL_DEBUG_LOGS:
-                print(f"      Heuristic : {round(heuristic_score, 3)}")
-                print(f"      Policy    : {round(policy_score, 3)}")
-            # =========================
-            # repetition AFTER proof check
-            # =========================
-            
-            if self._is_repetition(emb, progress):
-            
-                self.steps_trace.append({
-                    "step_index": self.step_count,
-                    "strategy": "CoT" if self.beam_size == 1 else "ToT",
-                    "accepted": False,
-                    "proposal": {
-                        "thought": thought,
-                        "confidence": confidence,
-                        "used_nodes": used_nodes
-                    },
-                    "final_score": 0.0
+            candidate_pool = []
+            seen_normalized = set()
+
+            # =========================================================
+            # Evaluate EACH generated candidate independently
+            # =========================================================
+
+            for cand in candidates:
+
+                thought = cand.get("thought", "").strip()
+                confidence = cand.get("confidence", 0.5)
+                used_nodes = cand.get("used_nodes", node_ids[:1])
+
+                if not thought:
+                    continue
+
+                # -----------------------------------------------------
+                # Normalize to avoid duplicate/paraphrase spam
+                # -----------------------------------------------------
+
+                normalized = self._normalize_text(thought)
+
+                if normalized in seen_normalized:
+                    continue
+
+                seen_normalized.add(normalized)
+
+                # -----------------------------------------------------
+                # Existing scoring pipeline
+                # KEEP YOUR CURRENT LOGIC HERE
+                # -----------------------------------------------------
+
+                emb = self.embed(thought)
+                relevance = max(
+                    (cosine(emb, tgt_emb)
+                    for tgt_emb in self.goal_target_embeddings),
+                    default=0.0
+                )
+
+                logic = self._logical_relation_score(thought)
+                logic_score = logic["score"]
+
+                temp_score = (
+                    0.6 * relevance
+                    + 0.4 * logic_score
+                )
+
+                candidate_pool.append({
+                    "thought": thought,
+                    "confidence": confidence,
+                    "used_nodes": used_nodes,
+                    "emb": emb,
+                    "temp_score": temp_score
                 })
 
+            # =========================================================
+            # Sort candidates by score
+            # =========================================================
+
+            candidate_pool.sort(
+                key=lambda x: x["temp_score"],
+                reverse=True
+            )
+
+            # =========================================================
+            # Conservative expansion
+            # Only keep top 2 candidates MAX
+            # =========================================================
+
+            top_candidates = []
+
+            local_embs = []
+
+            for cand in candidate_pool:
+
+                emb = cand["emb"]
+
+                redundant = False
+
+                for e in local_embs:
+
+                    if cosine(emb, e) > 0.92:
+                        redundant = True
+                        break
+
+                if redundant:
+                    continue
+
+                local_embs.append(emb)
+                top_candidates.append(cand)
+
+                if len(top_candidates) >= 2:
+                    break
+
+            # =========================================================
+            # NOW create branches only for survivors
+            # =========================================================
+
+            local_created_branches = []
+
+            for cand in top_candidates:
+                thought = cand["thought"]
+                confidence = cand["confidence"]
+                used_nodes = cand["used_nodes"]
+                emb = cand["emb"]
+
+                # =========================
+                # Trust Decay Logic
+                # =========================
+                # Find the max depth of the parents used for this thought
+                parent_depths = [self.node_depths.get(src, 0) for src in used_nodes]
+                node_depth = max(parent_depths) + 1 if parent_depths else 1
+                
+                # Decay trust by 15% for every generation past the first derivation
+                trust_decay = max(
+                    MIN_TRUST_DECAY,
+                    TRUST_DECAY_BASE ** (node_depth - 1)
+                )
+
+                # =========================
+                # ECHO PENALTY: Prevent Query Copying
+                # =========================
+                sim_to_full_query = cosine(emb, self.query_emb)
+                if sim_to_full_query > MAX_QUERY_SIMILARITY:
+                    self.steps_trace.append({
+                        "step_index": self.step_count,
+                        "strategy": "CoT" if self.beam_size == 1 else "ToT",
+                        "accepted": False,
+                        "proposal": {
+                            "thought": thought,
+                            "confidence": confidence,
+                            "used_nodes": used_nodes
+                        },
+                        "final_score": 0.0,
+                        "reason": "ECHO_PENALTY" # Logs that we killed a parrot
+                    })
+
+                    self._log_step_event(
+                        branch=branch,
+                        thought=thought,
+                        score=0.0,
+                        confidence=confidence,
+                        progress=0.0,
+                        logic_score=0.0,
+                        accepted=False,
+                        reason="ECHO_PENALTY"
+                    )
+
+                    if ENABLE_TRAJECTORY_LOGGING and SAVE_REJECTED_TRAJECTORIES:
+                        self.trajectory_samples.append(
+                            self._build_trajectory_sample(
+                                branch, thought, 0.0, confidence,
+                                0.0, 0.0, 0.0,
+                                trust_decay, False,
+                                "ECHO_PENALTY",
+                                False, node_depth, runtime_beam_size=runtime_beam_size,
+                            )
+                        )
+                    continue
+
+                # =========================
+                # NEW: PREMISE GROUNDING PENALTY
+                # =========================
+                # The thought MUST mathematically resemble at least one original premise
+                premise_support = max(cosine(emb, p_emb) for p_emb in self.premise_embeddings)
+                
+                if premise_support < MIN_PREMISE_GROUNDING:
+                    self.steps_trace.append({
+                        "step_index": self.step_count,
+                        "strategy": "CoT" if self.beam_size == 1 else "ToT",
+                        "accepted": False,
+                        "proposal": {
+                            "thought": thought,
+                            "confidence": confidence,
+                            "used_nodes": used_nodes
+                        },
+                        "final_score": 0.0,
+                        "reason": f"UNGROUNDED_HALLUCINATION (Support: {round(premise_support, 2)})"
+                    })
+
+                    if ENABLE_TRAJECTORY_LOGGING and SAVE_REJECTED_TRAJECTORIES:
+                        self.trajectory_samples.append(
+                            self._build_trajectory_sample(
+                                branch, thought, 0.0, confidence,
+                                0.0, 0.0, 0.0,
+                                trust_decay, False,
+                                "UNGROUNDED_HALLUCINATION",
+                                False, node_depth, runtime_beam_size=runtime_beam_size
+                            )
+                        )
+                    continue
+
+                prev_emb = None
+                if branch["last_node"]:
+                    prev_emb = self.node_embeddings[branch["last_node"]]
+
+                progress = self._progress(emb, prev_emb)
+                all_progress.append(progress)
+
+                relevance = max(
+                    (cosine(emb, tgt_emb)
+                    for tgt_emb in self.goal_target_embeddings),
+                    default=0.0
+                )
+
+                logic = self._logical_relation_score(thought)
+                logic_score = logic["score"]
+
+                # Apply trust decay ONLY to the LLM's confidence, not the hard metrics
+                # score = (
+                #     CONFIDENCE_WEIGHT * (confidence * trust_decay)
+                #     + RELEVANCE_WEIGHT * relevance
+                #     + PROGRESS_WEIGHT * max(progress, 0)
+                #     + LOGIC_WEIGHT * logic_score
+                # )
+                # ABOVE COMMENTED TO HOUSE RL-INFERENCE CHANGES
+                heuristic_score = (
+                    CONFIDENCE_WEIGHT * (confidence * trust_decay)
+                    + RELEVANCE_WEIGHT * relevance
+                    + PROGRESS_WEIGHT * max(progress, 0)
+                    + LOGIC_WEIGHT * logic_score
+                )
+
+                policy_score = 0.0
+
+                if ENABLE_RL_POLICY:
+
+                    rl_state = {
+                        "confidence": float(confidence),
+                        "relevance": float(relevance),
+                        "progress": float(progress),
+                        "logic_score": float(logic_score),
+                        "trust_decay": float(trust_decay),
+                        "branch_depth": len(branch["history"]),
+                        "beam_size": self.beam_size,
+                        "current_streak": branch.get("streak", 0),
+                        "graph_node_count": len(self.gs.nodes),
+                        "graph_edge_count": len(self.gs.edges),
+                        "num_used_nodes": len(used_nodes),
+                        "thought_length": len(thought.split()),
+                        "num_facts": len(self.gs.get_premises()),
+                        "is_got_merge": False
+                    }
+
+                    policy_score = self.policy_model.predict_value(
+                        rl_state
+                    )
+
+                if ENABLE_RL_POLICY and ENABLE_HYBRID_SCORING:
+
+                    score = (
+                        RL_POLICY_WEIGHT * policy_score
+                        + HEURISTIC_WEIGHT * heuristic_score
+                    )
+
+                elif ENABLE_RL_POLICY:
+
+                    score = policy_score
+
+                else:
+
+                    score = heuristic_score
+                print(f"   ⚙️ [Branch Eval] {thought}")
+                print(f"      Score: {round(score, 3)} | Trust: {round(trust_decay, 2)} | Logic: {round(logic_score, 2)}")
+
+                # RL LOGS
+                if ENABLE_RL_POLICY and RL_DEBUG_LOGS:
+                    print(f"      Heuristic : {round(heuristic_score, 3)}")
+                    print(f"      Policy    : {round(policy_score, 3)}")
+                # =========================
+                # repetition AFTER proof check
+                # =========================
+                
+                if self._is_repetition(emb, progress):
+                
+                    self.steps_trace.append({
+                        "step_index": self.step_count,
+                        "strategy": "CoT" if self.beam_size == 1 else "ToT",
+                        "accepted": False,
+                        "proposal": {
+                            "thought": thought,
+                            "confidence": confidence,
+                            "used_nodes": used_nodes
+                        },
+                        "final_score": 0.0
+                    })
+
+                    self._log_step_event(
+                        branch=branch,
+                        thought=thought,
+                        score=0.0,
+                        confidence=confidence,
+                        progress=progress,
+                        logic_score=logic_score,
+                        accepted=False,
+                        reason="REPETITION"
+                    )
+
+                    if ENABLE_TRAJECTORY_LOGGING and SAVE_REJECTED_TRAJECTORIES:
+                        self.trajectory_samples.append(
+                            self._build_trajectory_sample(
+                                branch, thought, 0.0, confidence, 
+                                relevance, progress, logic_score, 
+                                trust_decay, False, "REPETITION",
+                                False, node_depth, runtime_beam_size=runtime_beam_size,
+                            )
+                        )
+                    continue
+
+                if score < MIN_BRANCH_SCORE:
+                    self.steps_trace.append({
+                        "step_index": self.step_count,
+                        "strategy": "CoT" if self.beam_size == 1 else "ToT",
+                        "accepted": False,
+                        "proposal": {
+                            "thought": thought,
+                            "confidence": confidence,
+                            "used_nodes": used_nodes
+                        },
+                        "final_score": score
+                    })
+                    self._log_step_event(
+                        branch=branch,
+                        thought=thought,
+                        score=score,
+                        confidence=confidence,
+                        progress=progress,
+                        logic_score=logic_score,
+                        accepted=False,
+                        reason="LOW_SCORE"
+                    )
+
+                    if ENABLE_TRAJECTORY_LOGGING and SAVE_REJECTED_TRAJECTORIES:
+                        self.trajectory_samples.append(
+                            self._build_trajectory_sample(
+                                branch, thought, score, confidence,
+                                relevance, progress, logic_score,
+                                trust_decay, False, "LOW_SCORE",
+                                False, node_depth, runtime_beam_size=runtime_beam_size
+                            )
+                        )
+                    continue
+
+                # add node
+                node_id = self.gs.add_derived_node(thought)
+                self.node_embeddings[node_id] = emb
+                self.node_depths[node_id] = node_depth # NEW: Save depth
+
+                for src in used_nodes:
+                    if src in self.gs.nodes:
+                        self.gs.add_edge(src, node_id, "derives")
+
+                # =========================
+                # Update branch trajectory embedding
+                # =========================
+                
+                old_traj = branch.get("trajectory_embedding")
+                
+                if old_traj is None:
+                    new_traj = emb
+                else:
+                    alpha = 0.7
+                    new_traj = [
+                        alpha * a + (1 - alpha) * b
+                        for a, b in zip(old_traj, emb)
+                    ]
+                
+                new_branch = {
+                    "last_node": node_id,
+                    "score": branch["score"] + score,
+                    "history": branch["history"] + [node_id],
+                    "streak": max(0, branch.get("streak", 0) + (1 if progress > 0 else -1)),
+                    "trajectory_embedding": new_traj
+                }
+                print(f"[DEBUG] progress={progress:.4f} streak={new_branch['streak']}")
+
+                runtime_branches = new_branches
+
+                avg_branch_score = sum(
+                    b["score"] for b in runtime_branches
+                ) / max(len(runtime_branches), 1)
+
+                max_branch_score = max(
+                    [b["score"] for b in runtime_branches],
+                    default=0.0
+                )
+
+                min_branch_score_runtime = min(
+                    [b["score"] for b in runtime_branches],
+                    default=0.0
+                )
+
+                # =========================
+                # candidate proof BEFORE repetition
+                # =========================
+                
+                if self._is_support_trajectory(thought):            
+                    new_branch["candidate_score"] = score
+                    new_branch["completed"] = True # NEW: Lock this branch from future steps!
+                    print("\n🎯 Strong Support Trajectory Branch")
+                    print(thought)
+
+                if ENABLE_TRAJECTORY_LOGGING:
+                      self.trajectory_samples.append(
+                          self._build_trajectory_sample(
+                              new_branch, thought, score, confidence, relevance,
+                              progress, logic_score, trust_decay, True, "ACCEPTED",
+                              False,node_depth, avg_branch_score, max_branch_score, min_branch_score_runtime, runtime_beam_size=runtime_beam_size
+                          )
+                      )
                 self._log_step_event(
-                    branch=branch,
+                    branch=new_branch,
                     thought=thought,
-                    score=0.0,
+                    score=score,
                     confidence=confidence,
                     progress=progress,
                     logic_score=logic_score,
-                    accepted=False,
-                    reason="REPETITION"
+                    accepted=True
                 )
 
-                if ENABLE_TRAJECTORY_LOGGING and SAVE_REJECTED_TRAJECTORIES:
-                    self.trajectory_samples.append(
-                        self._build_trajectory_sample(
-                            branch, thought, 0.0, confidence, 
-                            relevance, progress, logic_score, 
-                            trust_decay, False, "REPETITION",
-                            False, node_depth
-                        )
-                    )
-                continue
-
-            if score < MIN_BRANCH_SCORE:
                 self.steps_trace.append({
                     "step_index": self.step_count,
                     "strategy": "CoT" if self.beam_size == 1 else "ToT",
-                    "accepted": False,
+                    "accepted": True,
                     "proposal": {
                         "thought": thought,
                         "confidence": confidence,
@@ -800,121 +1114,19 @@ Return JSON:
                     },
                     "final_score": score
                 })
-                self._log_step_event(
-                    branch=branch,
-                    thought=thought,
-                    score=score,
-                    confidence=confidence,
-                    progress=progress,
-                    logic_score=logic_score,
-                    accepted=False,
-                    reason="LOW_SCORE"
-                )
 
-                if ENABLE_TRAJECTORY_LOGGING and SAVE_REJECTED_TRAJECTORIES:
-                    self.trajectory_samples.append(
-                        self._build_trajectory_sample(
-                            branch, thought, score, confidence,
-                            relevance, progress, logic_score,
-                            trust_decay, False, "LOW_SCORE",
-                            False, node_depth
-                        )
+                local_created_branches.append(new_branch)
+                new_branches.append(new_branch)
+
+            for nb in local_created_branches:
+                last_node = nb["last_node"]
+
+                if last_node in self.node_embeddings:
+                    self.previous_embeddings.append(
+                        self.node_embeddings[last_node]
                     )
-                continue
 
-            # add node
-            node_id = self.gs.add_derived_node(thought)
-            self.node_embeddings[node_id] = emb
-            self.node_depths[node_id] = node_depth # NEW: Save depth
-
-            for src in used_nodes:
-                if src in self.gs.nodes:
-                    self.gs.add_edge(src, node_id, "derives")
-
-            # =========================
-            # Update branch trajectory embedding
-            # =========================
-            
-            old_traj = branch.get("trajectory_embedding")
-            
-            if old_traj is None:
-                new_traj = emb
-            else:
-                alpha = 0.7
-                new_traj = [
-                    alpha * a + (1 - alpha) * b
-                    for a, b in zip(old_traj, emb)
-                ]
-            
-            new_branch = {
-                "last_node": node_id,
-                "score": branch["score"] + score,
-                "history": branch["history"] + [node_id],
-                "streak": max(0, branch.get("streak", 0) + (1 if progress > 0 else -1)),
-                "trajectory_embedding": new_traj
-            }
-            print(f"[DEBUG] progress={progress:.4f} streak={new_branch['streak']}")
-
-            runtime_branches = new_branches
-
-            avg_branch_score = sum(
-                b["score"] for b in runtime_branches
-            ) / max(len(runtime_branches), 1)
-
-            max_branch_score = max(
-                [b["score"] for b in runtime_branches],
-                default=0.0
-            )
-
-            min_branch_score_runtime = min(
-                [b["score"] for b in runtime_branches],
-                default=0.0
-            )
-
-            # =========================
-            # candidate proof BEFORE repetition
-            # =========================
-            
-            if self._is_support_trajectory(thought):            
-                new_branch["candidate_score"] = score
-                new_branch["completed"] = True # NEW: Lock this branch from future steps!
-                print("\n🎯 Strong Support Trajectory Branch")
-                print(thought)
-
-            if ENABLE_TRAJECTORY_LOGGING:
-                  self.trajectory_samples.append(
-                      self._build_trajectory_sample(
-                          new_branch, thought, score, confidence, relevance,
-                          progress, logic_score, trust_decay, True, "ACCEPTED",
-                          False,node_depth, avg_branch_score, max_branch_score, min_branch_score_runtime
-                      )
-                  )
-            self._log_step_event(
-                branch=new_branch,
-                thought=thought,
-                score=score,
-                confidence=confidence,
-                progress=progress,
-                logic_score=logic_score,
-                accepted=True
-            )
-
-            self.steps_trace.append({
-                "step_index": self.step_count,
-                "strategy": "CoT" if self.beam_size == 1 else "ToT",
-                "accepted": True,
-                "proposal": {
-                    "thought": thought,
-                    "confidence": confidence,
-                    "used_nodes": used_nodes
-                },
-                "final_score": score
-            })
-
-            new_branches.append(new_branch)
-
-            self.previous_embeddings.append(emb)
-            if len(self.previous_embeddings) > 300:
+            while len(self.previous_embeddings) > 300:
                 self.previous_embeddings.pop(0)
 
         if not new_branches:
@@ -954,12 +1166,6 @@ Return JSON:
             diverse_branches = sorted(new_branches, key=lambda x: x["score"], reverse=True)[:self.beam_size]
 
 
-        print(f"\n[DEBUG] beam_size target = {self.beam_size}")
-        print(f"[DEBUG] surviving branches = {len(diverse_branches)}")
-        self.branches = diverse_branches[:self.beam_size]
-
-        
-
         # =========================
         # Adaptive Beam Logic
         # =========================
@@ -978,7 +1184,16 @@ Return JSON:
                 self.high_progress_streak += 1
                 if self.high_progress_streak >= HIGH_PROGRESS_STREAK_LIMIT:
                     self.beam_size = 1
-                    
+    
+        print(f"\n[DEBUG] beam_size target = {self.beam_size}")
+        print(f"[DEBUG] surviving branches = {len(diverse_branches)}")
+        runtime_beam_size = min(
+            len(diverse_branches),
+            self.beam_size
+        )
+        print("[DEBUG CHILDREN]", len(new_branches))
+        self.branches = diverse_branches[:self.beam_size]
+
         mode = "CoT" if self.beam_size == 1 else "ToT"
 
         print(f"[Step {self.step_count}] Mode: {mode}, Beam: {self.beam_size}")
@@ -1058,6 +1273,7 @@ Return JSON:
         )
     
         merged_count = 0
+        new_got_branches = []
     
         # =========================
         # pair top branches
@@ -1144,6 +1360,19 @@ Return JSON:
                 logic = self._logical_relation_score(thought)
 
                 logic_score = logic["score"]
+
+                neg_bonus = 0.0
+
+                if "not" in self.query.lower():
+
+                    if "not" in thought.lower():
+                        neg_bonus = 0.15
+
+                temp_score = (
+                    0.6 * relevance
+                    + 0.4 * logic_score
+                    + neg_bonus
+                )
                 
                 # score = (
                 #     GOT_CONFIDENCE_WEIGHT * confidence
@@ -1238,7 +1467,7 @@ Return JSON:
                     merged_traj = emb
     
                 # add merged branch
-                self.branches.append({
+                new_got_branches.append({
                     "last_node": node_id,
                     "score": max(b1["score"], b2["score"]) + score,
                     "history": b1["history"] + b2["history"] + [node_id],
@@ -1262,13 +1491,16 @@ Return JSON:
                 if ENABLE_TRAJECTORY_LOGGING:
                       self.trajectory_samples.append(
                           self._build_trajectory_sample(
-                              self.branches[-1], thought, score, confidence, relevance, 0.0,
-                              logic_score, 1.0, True, "GOT_MERGE", True, 0 )
+                              new_got_branches[-1], thought, score, confidence, relevance, 0.0,
+                              logic_score, 1.0, True, "GOT_MERGE", True, 0, runtime_beam_size=len(self.branches)
+                          )
                       )
     
                 merged_count += 1
 
         # keep strongest branches only
+        self.branches.extend(new_got_branches)
+
         self.branches = sorted(
             self.branches,
             key=lambda b: b["score"],

@@ -14,12 +14,12 @@ MAX_STEPS = 10  # Maximum reasoning iterations allowed before stopping the orche
 
 INITIAL_BEAM_SIZE = 1  # Initial reasoning mode: 1 = focused CoT-style search
 MAX_BEAM_SIZE = 3  # Maximum number of concurrent reasoning branches allowed during ToT exploration
-
+NUM_THOUGHTS_PER_STEP = 3  # Number of new thoughts generated per branch at each reasoning step
 # ----------------------------
 # Repetition / Convergence
 # ----------------------------
 
-REPETITION_THRESHOLD = 0.97  # Semantic similarity threshold above which two thoughts are considered repetitive
+REPETITION_THRESHOLD = 0.995  # Semantic similarity threshold above which two thoughts are considered repetitive
 GOAL_CONVERGENCE_THRESHOLD = 0.80  # Reserved threshold for detecting semantic convergence toward the final goal
 
 # ----------------------------
@@ -43,16 +43,16 @@ MIN_TRUST_DECAY = 0.65  # Lower bound preventing deep branches from collapsing t
 # Branch Scoring Weights
 # ----------------------------
 
-CONFIDENCE_WEIGHT = 0.35  # Contribution of LLM self-confidence to branch score
-RELEVANCE_WEIGHT = 0.25  # Contribution of semantic similarity to query targets
-PROGRESS_WEIGHT = 0.15  # Contribution of forward semantic movement relative to previous reasoning state
+CONFIDENCE_WEIGHT = 0.15  # Contribution of LLM self-confidence to branch score
+RELEVANCE_WEIGHT = 0.35  # Contribution of semantic similarity to query targets
+PROGRESS_WEIGHT = 0.25  # Contribution of forward semantic movement relative to previous reasoning state
 LOGIC_WEIGHT = 0.10  # Contribution of NLI-based logical consistency score
 
 # ----------------------------
 # Acceptance Thresholds
 # ----------------------------
 
-MIN_BRANCH_SCORE = 0.30  # Minimum branch score required for accepting a newly generated thought
+MIN_BRANCH_SCORE = 0.15  # Minimum branch score required for accepting a newly generated thought
 
 # ----------------------------
 # Semantic Grounding
@@ -146,8 +146,8 @@ DEFAULT_CONFIDENCE = 0.5  # Fallback confidence assigned when model omits confid
 # LLM Sampling
 # ----------------------------
 
-TRANSLATOR_LLM_TEMPERATURE = 0.2  # Low temperature to reduce symbolic randomness during translation
-TRANSLATOR_TOP_P = 0.75  # Restricts token sampling space for deterministic ontology preservation
+TRANSLATOR_LLM_TEMPERATURE = 0.1  # Low temperature to reduce symbolic randomness during translation
+TRANSLATOR_TOP_P = 0.3  # Restricts token sampling space for deterministic ontology preservation
 
 # ----------------------------
 # Ontology / Symbolic Discipline
