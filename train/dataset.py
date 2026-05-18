@@ -25,7 +25,15 @@ FEATURE_COLUMNS = [
 
     "avg_branch_score",
     "max_branch_score",
-    "min_branch_score_runtime"
+    "min_branch_score_runtime",
+
+    "beam_x_progress",
+    "beam_x_logic",
+    "beam_x_relevance",
+    "beam_x_depth",
+
+    "got_x_logic",
+    "got_x_progress"
 ]
 
 def load_rl_dataset():
@@ -66,6 +74,37 @@ def load_rl_dataset():
 
     if len(df) < 10:
         print("\n❌ CRITICAL: Not enough pure signal data left after dropping UNKNOWNs.")
+
+
+    df["beam_x_progress"] = (
+        df["beam_size"]
+        * df["progress"]
+    )
+
+    df["beam_x_logic"] = (
+        df["beam_size"]
+        * df["logic_score"]
+    )
+
+    df["beam_x_relevance"] = (
+        df["beam_size"]
+        * df["relevance"]
+    )
+
+    df["beam_x_depth"] = (
+        df["beam_size"]
+        * df["branch_depth"]
+    )
+
+    df["got_x_logic"] = (
+        df["is_got_merge"]
+        * df["logic_score"]
+    )
+
+    df["got_x_progress"] = (
+        df["is_got_merge"]
+        * df["progress"]
+    )
 
     return df
 

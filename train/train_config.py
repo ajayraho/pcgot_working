@@ -28,3 +28,7 @@ POLICY_WEIGHT = 0.30
 MODEL_OUTPUT_PATH = "train/outputs/pcgot_policy.xgb"
 FEATURES_OUTPUT_PATH = "train/outputs/feature_columns.json"
 IMPORTANCE_PLOT_PATH = "train/outputs/feature_importance.png"
+
+SUCCESS_SAMPLE_WEIGHT = 1.0
+
+FAILURE_SAMPLE_WEIGHT = 5

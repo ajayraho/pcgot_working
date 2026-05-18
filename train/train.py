@@ -3,7 +3,7 @@ import json
 import joblib
 import matplotlib.pyplot as plt
 import pandas as pd
-
+import numpy as np
 from sklearn.metrics import mean_squared_error
 from sklearn.model_selection import train_test_split
 
@@ -51,12 +51,66 @@ print(df[[
 X = df[FEATURE_COLUMNS]
 y = df["target_value"]
 
+failure_mask = (
+    y < 0
+).astype(int)
+
 X_train, X_test, y_train, y_test = train_test_split(
     X,
     y,
+
     test_size=TEST_SIZE,
-    random_state=RANDOM_SEED
+
+    random_state=RANDOM_SEED,
+
+    stratify=failure_mask
 )
+
+
+print("\nTRAIN DISTRIBUTION")
+
+print(
+    "Positive:",
+    np.sum(y_train > 0)
+)
+
+print(
+    "Negative:",
+    np.sum(y_train < 0)
+)
+
+print(
+    "\nNegative target stats:"
+)
+
+print(
+    y_train[y_train < 0].describe()
+)
+
+
+num_pos = np.sum(
+    y_train > 0
+)
+
+num_neg = np.sum(
+    y_train < 0
+)
+
+failure_weight = (
+    num_pos / max(num_neg,1)
+)
+
+sample_weights = np.where(
+    y_train < 0,
+    failure_weight,
+    1.0
+)
+
+print(
+    f"Failure weight: {failure_weight}"
+)
+
+FAILURE_SAMPLE_WEIGHT = failure_weight
 
 model = XGBRegressor(
     n_estimators=XGB_NUM_ESTIMATORS,
@@ -80,9 +134,35 @@ print(f"Features : {len(FEATURE_COLUMNS)}")
 
 print("\nStarting training...\n")
 
+# ==================================================
+# Failure-aware weighting
+# Symbolic failures are rare but valuable negatives
+# ==================================================
+
+sample_weights = [
+
+    FAILURE_SAMPLE_WEIGHT
+    if y < 0
+    else SUCCESS_SAMPLE_WEIGHT
+
+    for y in y_train
+]
+
+print("\nSample Weights:")
+
+print(
+    f"Failures weight = {FAILURE_SAMPLE_WEIGHT}"
+)
+
+print(
+    f"Success weight = {SUCCESS_SAMPLE_WEIGHT}"
+)
+
 model.fit(
     X_train,
     y_train,
+
+    sample_weight=sample_weights,
 
     eval_set=[
         (X_train, y_train),
