@@ -51,7 +51,21 @@ def load_rl_dataset():
     if IGNORE_TRANSLATION_FAILURES:
         df = df[df["translation_failed"] == 0]
 
-    print(f"Rows after filtering: {len(df)}")
+    # ============================================================
+    # RUTHLESS FILTERING: PURE SIGNAL ONLY
+    # Drop 'UNKNOWN' / noisy rewards. Keep ONLY absolute logic outcomes.
+    # ============================================================
+    if "reward_source" in df.columns:
+        df = df[df["reward_source"].isin(["SYMBOLIC_SUCCESS", "SYMBOLIC_FAILURE"])]
+    else:
+        # Fallback if reward_source isn't logged: keep only 1.0 and -0.75
+        print("'reward_source' column not found. Falling back to filtering by reward values.")
+        df = df[df["reward"].isin([1.0, -0.75])]
+
+    print(f"Rows after filtering (Clean Signal): {len(df)}")
+
+    if len(df) < 10:
+        print("\n❌ CRITICAL: Not enough pure signal data left after dropping UNKNOWNs.")
 
     return df
 

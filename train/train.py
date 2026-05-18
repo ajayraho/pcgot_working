@@ -66,7 +66,8 @@ model = XGBRegressor(
     colsample_bytree=XGB_COLSAMPLE,
     random_state=RANDOM_SEED,
     eval_metric="rmse",
-    verbosity=1
+    verbosity=1,
+    reg_lambda=5.0
 )
 
 print("\n" + "=" * 60)
