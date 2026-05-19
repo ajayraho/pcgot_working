@@ -75,6 +75,87 @@ def load_rl_dataset():
     if len(df) < 10:
         print("\n❌ CRITICAL: Not enough pure signal data left after dropping UNKNOWNs.")
 
+    # ============================================================
+    # Curriculum balancing
+    # Keep ALL failures
+    # Downsample easy successes
+    # ============================================================
+
+    success_df = df[
+        df["reward_source"]
+        == "SYMBOLIC_SUCCESS"
+    ]
+
+    failure_df = df[
+        df["reward_source"]
+        == "SYMBOLIC_FAILURE"
+    ]
+
+    print(
+        "\nBefore balancing:"
+    )
+
+    print(
+        success_df["reward_source"]
+        .value_counts()
+    )
+
+    print(
+        failure_df["reward_source"]
+        .value_counts()
+    )
+
+    # keep harder successes
+    # smaller reward-side trajectories first
+
+    success_df = success_df.sort_values(
+        by=[
+            "branch_depth",
+            "logic_score",
+            "progress"
+        ],
+
+        ascending=[
+            True,
+            True,
+            True
+        ]
+    )
+
+    target_success = min(
+        len(success_df),
+
+        len(failure_df) * 2
+    )
+
+    success_df = success_df.iloc[
+        :target_success
+    ]
+
+    df = pd.concat([
+
+        success_df,
+
+        failure_df
+
+    ]).sample(
+
+        frac=1,
+
+        random_state=RANDOM_SEED
+
+    ).reset_index(
+        drop=True
+    )
+
+    print(
+        "\nAfter balancing:"
+    )
+
+    print(
+        df["reward_source"]
+        .value_counts()
+    )
 
     df["beam_x_progress"] = (
         df["beam_size"]
@@ -105,7 +186,7 @@ def load_rl_dataset():
         df["is_got_merge"]
         * df["progress"]
     )
-
+    
     return df
 
 def compute_discounted_returns(df):
