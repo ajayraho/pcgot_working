@@ -49,7 +49,14 @@ print(df[[
 ]].head())
 
 X = df[FEATURE_COLUMNS]
-y = df["target_value"]
+# Compress extremes but preserve ordering
+y = np.sign(
+    df["target_value"]
+) * np.log1p(
+    np.abs(
+        df["target_value"]
+    )
+)
 
 failure_mask = (
     y < 0
@@ -121,7 +128,9 @@ model = XGBRegressor(
     random_state=RANDOM_SEED,
     eval_metric="rmse",
     verbosity=1,
-    reg_lambda=5.0
+    reg_lambda=XGB_REG_LAMBDA,
+    min_child_weight=XGB_MIN_CHILD_WEIGHT,
+    gamma=XGB_GAMMA,
 )
 
 print("\n" + "=" * 60)
@@ -174,7 +183,23 @@ model.fit(
 
 print("\n✅ Training complete.")
 
+print(
+    "TRAIN FEATURES:",
+    model.n_features_in_
+)
+
 preds = model.predict(X_test)
+
+preds_raw = np.sign(preds) * (
+    np.exp(
+        np.abs(preds)
+    ) - 1
+)
+
+actual_raw = df.loc[
+    y_test.index,
+    "target_value"
+]
 
 from sklearn.metrics import r2_score
 
@@ -185,6 +210,87 @@ print(f"Validation R² Score : {r2:.4f}")
 mse = mean_squared_error(y_test, preds)
 
 print(f"\nValidation MSE: {mse:.6f}")
+
+# ==========================================================
+# Additional diagnostics for paper
+# ==========================================================
+
+from sklearn.metrics import (
+    mean_absolute_error,
+    explained_variance_score
+)
+
+mae = mean_absolute_error(
+    y_test,
+    preds
+)
+
+evs = explained_variance_score(
+    y_test,
+    preds
+)
+
+corr = np.corrcoef(
+    y_test,
+    preds
+)[0,1]
+
+print("\nMODEL DIAGNOSTICS")
+
+print(
+    f"MAE : {mae:.4f}"
+)
+
+print(
+    f"Explained Variance : {evs:.4f}"
+)
+
+print(
+    f"Correlation(actual,pred): {corr:.4f}"
+)
+
+print(
+    "Raw correlation:",
+    np.corrcoef(
+        actual_raw,
+        preds_raw
+    )[0,1]
+)
+
+# negative prediction quality
+
+neg_mask = (
+    y_test < 0
+)
+
+if np.sum(neg_mask) > 0:
+
+    neg_mae = mean_absolute_error(
+
+        y_test[neg_mask],
+
+        preds[neg_mask]
+    )
+
+    print(
+        f"Negative MAE : {neg_mae:.4f}"
+    )
+
+# ranking quality
+
+rank_corr = pd.Series(
+    y_test
+).corr(
+
+    pd.Series(preds),
+
+    method="spearman"
+)
+
+print(
+    f"Spearman Rank Corr : {rank_corr:.4f}"
+)
+
 
 print("\n" + "=" * 60)
 print("SAMPLE PREDICTIONS")
@@ -208,6 +314,34 @@ importance_df = pd.DataFrame({
 importance_df = importance_df.sort_values(
     by="importance",
     ascending=False
+)
+
+
+print("\nTOP FEATURES")
+
+print(
+    importance_df.head(10)
+)
+
+beam_cols = [
+
+    "beam_x_progress",
+
+    "beam_x_logic",
+
+    "beam_x_relevance",
+
+    "beam_x_depth"
+]
+
+beam_imp = importance_df[
+    importance_df.feature.isin(
+        beam_cols
+    )
+]["importance"].sum()
+
+print(
+    f"\nTotal ToT importance: {beam_imp:.4f}"
 )
 
 print("FEATURE IMPORTANCE")
