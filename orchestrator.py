@@ -3,7 +3,7 @@ import re
 import math
 import copy
 from config import *
-from run_rl.policy_model import PolicyModel
+from policy_model import PolicyModel
 
 # =========================
 # Helpers (plug your embed fn here)
@@ -924,7 +924,10 @@ Return EXACTLY this JSON format and nothing else:
                         "num_used_nodes": len(used_nodes),
                         "thought_length": len(thought.split()),
                         "num_facts": len(self.gs.get_premises()),
-                        "is_got_merge": False
+                        "is_got_merge": False,
+                        "avg_branch_score": avg_branch_score,
+                        "max_branch_score": max_branch_score,
+                        "min_branch_score_runtime": min_branch_score_runtime,
                     }
 
                     policy_score = self.policy_model.predict_value(
@@ -937,6 +940,9 @@ Return EXACTLY this JSON format and nothing else:
                         RL_POLICY_WEIGHT * policy_score
                         + HEURISTIC_WEIGHT * heuristic_score
                     )
+                    print(f"         Policy Score: {round(policy_score, 3)}")
+                    print(f"         Heuristic Score: {round(heuristic_score, 3)}")
+                    print(f"         Combined Score: {round(score, 3)}")
 
                 elif ENABLE_RL_POLICY:
 
@@ -1400,14 +1406,28 @@ Return EXACTLY this JSON format and nothing else:
                             len(b1["history"]),
                             len(b2["history"])
                         ),
-                        "beam_size": len(self.branches),
+                        "beam_size": self.beam_size,
                         "current_streak": 0,
                         "graph_node_count": len(self.gs.nodes),
                         "graph_edge_count": len(self.gs.edges),
                         "num_used_nodes": 2,
                         "thought_length": len(thought.split()),
                         "num_facts": len(self.gs.get_premises()),
-                        "is_got_merge": True
+                        "is_got_merge": True,
+                        # NEW
+                        "avg_branch_score": sum(
+                            b["score"] for b in self.branches
+                        ) / max(len(self.branches), 1),
+
+                        "max_branch_score": max(
+                            [b["score"] for b in self.branches],
+                            default=0.0
+                        ),
+
+                        "min_branch_score_runtime": min(
+                            [b["score"] for b in self.branches],
+                            default=0.0
+                        ),
                     }
 
                     policy_score = self.policy_model.predict_value(
@@ -1420,6 +1440,9 @@ Return EXACTLY this JSON format and nothing else:
                         RL_POLICY_WEIGHT * policy_score
                         + HEURISTIC_WEIGHT * heuristic_score
                     )
+                    print(f"         Heuristic Score [GoT Merge]: {round(heuristic_score, 3)}")
+                    print(f"         Policy Score [GoT Merge]: {round(policy_score, 3)}")
+                    print(f"         Hybrid Score [GoT Merge]: {round(score, 3)}")
 
                 elif ENABLE_RL_POLICY:
 
