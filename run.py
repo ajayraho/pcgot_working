@@ -23,16 +23,15 @@ VERBOSE_EXAMPLE_PREAMBLE = False
 # =========================
 # CONFIG (PARALLEL RUN SETUP)
 # =========================
-START_IDX = 0
-END_IDX = 100
-
-INPUT_FILE = "dataset/active/folio.jsonl"
-ORCH_OUTPUT_DIR = "dataset/orchestrator_outputs"
-TRANSLATED_DIR = "dataset/translated"
-RESULTS_DIR = "results"
-LOGS_DIR = "logs"
+START_IDX = 600
+END_IDX = 650
 
 import os
+INPUT_FILE = "dataset/active/folio.jsonl"
+ORCH_OUTPUT_DIR = os.getenv("PCGOT_ORCH_DIR", "dataset/orchestrator_outputs")
+TRANSLATED_DIR = os.getenv("PCGOT_TRANSLATED_DIR", "dataset/translated")
+LOGS_DIR = os.getenv("PCGOT_LOG_DIR", "logs")
+RESULTS_DIR = "test_results"
 # Dynamically name the CSVs to prevent write collisions
 RESULTS_CSV = os.path.join(RESULTS_DIR, f"results_{START_IDX}_{END_IDX}.csv")
 RL_DATA_CSV = os.path.join(RESULTS_DIR, f"rl_trajectories_{START_IDX}_{END_IDX}.csv")
@@ -292,7 +291,7 @@ def run():
     
     log_path = os.path.join(
         LOGS_DIR,
-        f"log_{timestamp}.txt"
+        f"log_{timestamp}.log"
     )
     
     sys.stdout = TeeLogger(

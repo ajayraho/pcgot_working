@@ -26,6 +26,8 @@ class Orchestrator:
         embed_fn,
         nli_fn
     ):
+        self.llm_calls = 0
+        self.total_branches = 0
 
         self.gs = graph_state
         self.llm = llm_fn
@@ -229,6 +231,7 @@ Return ONLY JSON:
         try:
     
             res = self.llm(prompt)
+            self.llm_calls += 1
     
             targets = res.get("targets", [])
     
@@ -434,6 +437,7 @@ Return ONLY JSON:
         try:
     
             res = self.llm(prompt)
+            self.llm_calls += 1
     
             return bool(res.get("match", False))
     
@@ -674,6 +678,7 @@ Return EXACTLY this JSON format and nothing else:
             prompt = self.build_prompt(node_ids)
 
             res = self.llm(prompt)
+            self.llm_calls += 1
 
             if isinstance(res, list):
                 candidates = res
@@ -1199,6 +1204,7 @@ Return EXACTLY this JSON format and nothing else:
         )
         print("[DEBUG CHILDREN]", len(new_branches))
         self.branches = diverse_branches[:self.beam_size]
+        self.total_branches += len(self.branches)
 
         mode = "CoT" if self.beam_size == 1 else "ToT"
 
@@ -1343,6 +1349,7 @@ Return EXACTLY this JSON format and nothing else:
                 print("Branch A:", t1)
                 print("Branch B:", t2)
                 res = self.llm(prompt)
+                self.llm_calls += 1
                 
     
                 thought = res.get("thought", res.get("deduction", "")).strip()
@@ -1529,6 +1536,7 @@ Return EXACTLY this JSON format and nothing else:
             key=lambda b: b["score"],
             reverse=True
         )[:self.max_beam]
+        self.total_branches += len(self.branches)
 
     def should_trigger_got(self):
         if len(self.branches) < 2:
