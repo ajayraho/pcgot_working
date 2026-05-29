@@ -61,3 +61,7 @@ dataset/**/.git/
 
 train/outputs/
 train/*.csv
+
+test_results/*
+test_results/*.csv
+test_results_*
