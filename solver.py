@@ -1,5 +1,6 @@
 from z3 import *
-
+import re
+from collections import defaultdict
 from fol_parser import parse_fol
 
 # =========================
@@ -8,6 +9,45 @@ from fol_parser import parse_fol
 DEBUG_SOLVER = True
 
 SOLVER_TIMEOUT_MS = 10000
+
+def detect_predicate_inconsistencies(premises, query):
+
+    all_fol = premises + [query]
+
+    predicate_arities = defaultdict(set)
+
+    pattern = r'([A-Za-z_][A-Za-z0-9_]*)\((.*?)\)'
+
+    for fol in all_fol:
+
+        matches = re.findall(pattern, fol)
+
+        for pred, args in matches:
+
+            args = args.strip()
+
+            if not args:
+                arity = 0
+            else:
+                arity = len(
+                    [x for x in args.split(",")]
+                )
+
+            predicate_arities[pred].add(arity)
+
+    inconsistencies = []
+
+    for pred, arities in predicate_arities.items():
+
+        if len(arities) > 1:
+
+            inconsistencies.append(
+                (pred, sorted(arities))
+            )
+
+    return inconsistencies
+
+
 
 # =========================
 # SOLVER CLASS
@@ -76,6 +116,26 @@ class FOLSolver:
         try:
     
             query_expr = parse_fol(query_fol)
+            issues = detect_predicate_inconsistencies(
+                [
+                    str(x)
+                    for x in self.solver.assertions()
+                ],
+                query_fol
+            )
+
+            if issues:
+
+                print("\n" + "!" * 60)
+                print("PREDICATE ARITY MISMATCH DETECTED")
+
+                for pred, arities in issues:
+
+                    print(
+                        f"{pred}: arities={arities}"
+                    )
+
+                print("!" * 60)
     
         except Exception as e:
     

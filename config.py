@@ -58,7 +58,7 @@ MIN_BRANCH_SCORE = 0.15  # Minimum branch score required for accepting a newly g
 # Semantic Grounding
 # ----------------------------
 
-MIN_PREMISE_GROUNDING = 0.45  # Minimum semantic similarity required between a thought and original premises
+MIN_PREMISE_GROUNDING = 0.40  # Minimum semantic similarity required between a thought and original premises
 
 # ----------------------------
 # Echo Penalty / Query Copy Protection
@@ -193,8 +193,8 @@ SAVE_REJECTED_TRAJECTORIES = True # Log bad branches to learn negative signals
 
 ENABLE_RL_POLICY = False  # Master switch for enabling RL policy guidance during reasoning
 
-RL_POLICY_WEIGHT = 0.65
-HEURISTIC_WEIGHT = 0.35
+RL_POLICY_WEIGHT = 0.30  # Relative weight of RL policy score vs heuristic branch scoring
+HEURISTIC_WEIGHT = 0.70  # Relative weight of traditional heuristic scoring components
 
 RL_ACCEPT_THRESHOLD = 0.15
 

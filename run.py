@@ -23,13 +23,13 @@ VERBOSE_EXAMPLE_PREAMBLE = False
 # =========================
 # CONFIG (PARALLEL RUN SETUP)
 # =========================
-START_IDX = 600
-END_IDX = 650
+START_IDX = 700
+END_IDX = 750
 
 import os
 INPUT_FILE = "dataset/active/folio.jsonl"
 ORCH_OUTPUT_DIR = os.getenv("PCGOT_ORCH_DIR", "dataset/orchestrator_outputs")
-TRANSLATED_DIR = os.getenv("PCGOT_TRANSLATED_DIR", "dataset/translated")
+TRANSLATED_DIR = os.getenv("PCGOT_TRANSLATED_DIR", "dataset/translated_after_translator_improvement")
 LOGS_DIR = os.getenv("PCGOT_LOG_DIR", "logs")
 RESULTS_DIR = "test_results"
 # Dynamically name the CSVs to prevent write collisions
